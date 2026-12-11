@@ -251,6 +251,72 @@ fn attr_in(fragment: &str, attr: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
+#[test]
+fn save_preserves_sheet_visibility_and_active_tab() {
+    // Authored with openpyxl, not the writer under test.
+    let mut wb = Workbook::open("samples/sheet_visibility.xlsx").unwrap();
+    assert_eq!(wb.active().unwrap().title(), "Dashboard");
+    wb.active_mut().unwrap().set_cell("B2", 99.0);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("edited.xlsx");
+    wb.save(&path).unwrap();
+
+    let xml = read_zip_entry(&path, "xl/workbook.xml");
+    let sheets: Vec<_> = xml
+        .split("<sheet ")
+        .skip(1)
+        .map(|part| {
+            let tag = part.split_once('>').unwrap().0;
+            (
+                attr_in(tag, "name").unwrap(),
+                attr_in(tag, "state").unwrap_or_else(|| "visible".into()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        sheets,
+        [
+            ("Internal".into(), "hidden".into()),
+            ("Summary".into(), "visible".into()),
+            ("Archive".into(), "veryHidden".into()),
+            ("Dashboard".into(), "visible".into()),
+        ]
+    );
+    assert_eq!(attr_in(&xml, "activeTab").as_deref(), Some("3"));
+    let data = read_zip_entry(&path, "xl/worksheets/sheet4.xml");
+    let cell = data
+        .split_once("r=\"B2\"")
+        .unwrap()
+        .1
+        .split_once("</c>")
+        .unwrap()
+        .0;
+    assert!(cell.contains("<v>99</v>"), "{cell}");
+
+    let reopened = Workbook::open(&path).unwrap();
+    let active = reopened.active().unwrap();
+    assert_eq!(active.title(), "Dashboard");
+    assert_eq!(active.cell("B2").unwrap().value(), &Value::Number(99.0));
+    let lazy = Workbook::open_readonly(&path).unwrap();
+    assert_eq!(lazy.active().unwrap().title(), "Dashboard");
+}
+
+#[test]
+fn new_workbook_defaults_to_visible_sheets_and_first_tab() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("new.xlsx");
+    let mut wb = Workbook::new();
+    wb.create_sheet("Second");
+    wb.save(&path).unwrap();
+    let xml = read_zip_entry(&path, "xl/workbook.xml");
+    assert_eq!(attr_in(&xml, "activeTab").as_deref(), Some("0"));
+    assert!(!xml.contains("state=\"hidden\""));
+    assert!(!xml.contains("state=\"veryHidden\""));
+    let reopened = Workbook::open(&path).unwrap();
+    assert_eq!(reopened.sheetnames(), ["Sheet", "Second"]);
+    assert_eq!(reopened.active().unwrap().title(), "Sheet");
+}
+
 /// Every `Id` attribute across all `<Relationship>` elements, in document order.
 fn relationship_ids(rels_xml: &str) -> Vec<String> {
     rels_xml
