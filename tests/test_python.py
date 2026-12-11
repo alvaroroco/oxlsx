@@ -55,6 +55,24 @@ def new_wb(request):
 # ---------------------------------------------------------------------------
 
 
+def test_save_preserves_sheet_visibility_and_active_tab(tmp_path):
+    wb = oxlsx.load_workbook("samples/sheet_visibility.xlsx")
+    assert wb.active.title == "Dashboard"
+    wb.active["B2"] = 99
+    path = tmp_path / "edited.xlsx"
+    wb.save(str(path))
+
+    reopened = openpyxl.load_workbook(path)
+    assert [(ws.title, ws.sheet_state) for ws in reopened] == [
+        ("Internal", "hidden"),
+        ("Summary", "visible"),
+        ("Archive", "veryHidden"),
+        ("Dashboard", "visible"),
+    ]
+    assert reopened.active.title == "Dashboard"
+    assert reopened.active["B2"].value == 99
+
+
 def test_load_workbook(load_wb):
     wb = load_wb("samples/test.xlsx")
     assert wb is not None

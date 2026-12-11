@@ -1,4 +1,5 @@
 use crate::styles::CellXf;
+use crate::workbook_rels::SheetState;
 use crate::{
     Color, Comment, ConditionalRule, Dxf, Fill, Font, Hyperlink, OxlsxError, StyleSheet, Value,
     Workbook, Worksheet, defined_names, sheet_rels,
@@ -1186,22 +1187,27 @@ fn write_workbook_xml(
     )?;
 
     write_start(&mut xml, "bookViews", &[])?;
-    write_empty(&mut xml, "workbookView", &[("activeTab", "0")])?;
+    write_empty(
+        &mut xml,
+        "workbookView",
+        &[("activeTab", &wb.active_index.to_string())],
+    )?;
     write_end(&mut xml, "bookViews")?;
 
     write_start(&mut xml, "sheets", &[])?;
     for (idx, ws) in wb.worksheets().iter().enumerate() {
         let sheet_id = (idx + 1).to_string();
-        let rid = (idx + 2).to_string();
-        write_empty(
-            &mut xml,
-            "sheet",
-            &[
-                ("name", ws.title()),
-                ("sheetId", sheet_id.as_str()),
-                ("r:id", format!("rId{rid}").as_str()),
-            ],
-        )?;
+        let rid = format!("rId{}", idx + 2);
+        let mut sheet = BytesStart::new("sheet");
+        sheet.push_attribute(("name", ws.title()));
+        sheet.push_attribute(("sheetId", sheet_id.as_str()));
+        sheet.push_attribute(("r:id", rid.as_str()));
+        match ws.state {
+            SheetState::Visible => {}
+            SheetState::Hidden => sheet.push_attribute(("state", "hidden")),
+            SheetState::VeryHidden => sheet.push_attribute(("state", "veryHidden")),
+        }
+        xml.write_event(Event::Empty(sheet))?;
     }
     write_end(&mut xml, "sheets")?;
     defined_names::write_defined_names_block(

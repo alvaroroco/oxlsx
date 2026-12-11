@@ -7,7 +7,7 @@ use crate::sheet_rels::{
     relation_target_for_type, relation_targets_for_type, resolve_sheet_target, sheet_rels_path,
 };
 use crate::table::{RawTable, Table, derive_columns_from_header, parse_table_xml};
-use crate::workbook_rels::parse_sheet_refs;
+use crate::workbook_rels::{SheetState, parse_sheet_metadata};
 use crate::xml::attr_value;
 use crate::{
     Fill, Font, Hyperlink, OxlsxError, ReadonlyWorkbook, SharedStrings, StyleId, StyleSheet,
@@ -194,6 +194,7 @@ impl Cell {
 #[derive(Debug, Clone, Default)]
 pub struct Worksheet {
     name: String,
+    pub(crate) state: SheetState,
     cells: HashMap<String, Cell>,
     pub(crate) merged_cells: Vec<String>,
     pub(crate) column_widths: HashMap<u32, f64>,
@@ -227,6 +228,7 @@ impl Worksheet {
     pub(crate) fn new(name: &str) -> Self {
         Self {
             name: name.to_string(),
+            state: SheetState::Visible,
             cells: HashMap::new(),
             merged_cells: Vec::new(),
             column_widths: HashMap::new(),
@@ -1176,7 +1178,7 @@ fn shift_dimension_map(map: &mut HashMap<u32, f64>, start: u32, delta: i64) {
 #[derive(Debug, Clone)]
 pub struct Workbook {
     sheets: Vec<Worksheet>,
-    active_index: usize,
+    pub(crate) active_index: usize,
     pub(crate) source_path: Option<PathBuf>,
     pub(crate) original_styles: Option<Arc<StyleSheet>>,
     pub(crate) original_sheet_rels: Vec<Vec<SheetRelEntry>>,
@@ -1247,8 +1249,8 @@ impl Workbook {
                 bytes
             };
 
-            let (sheet_refs, active_index) = parse_sheet_refs(
-                BufReader::new(Cursor::new(workbook_xml.clone())),
+            let (sheet_refs, active_index) = parse_sheet_metadata(
+                workbook_xml.as_slice(),
                 BufReader::new(Cursor::new(rels_xml)),
             )?;
             let (
@@ -1273,13 +1275,15 @@ impl Workbook {
 
         let mut sheets = Vec::with_capacity(sheet_refs.len());
         let mut original_sheet_rels = Vec::with_capacity(sheet_refs.len());
-        for sheet_ref in &sheet_refs {
+        for sheet in sheet_refs {
+            let sheet_ref = sheet.reference;
             let sheet_file = archive
                 .by_name(&sheet_ref.zip_path)
                 .map_err(|_| OxlsxError::MissingPart(sheet_ref.zip_path.clone()))?;
             let (mut ws, raw_hyperlinks) =
                 parse_sheet(BufReader::new(sheet_file), styles.clone(), &shared_strings)?;
-            ws.name = sheet_ref.name.clone();
+            ws.name = sheet_ref.name;
+            ws.state = sheet.state;
 
             let rels_path = sheet_rels_path(&sheet_ref.zip_path);
             let sheet_rels = match archive.by_name(&rels_path) {
@@ -1627,6 +1631,7 @@ fn parse_sheet<R: BufRead>(
     Ok((
         Worksheet {
             name: String::new(),
+            state: SheetState::Visible,
             cells,
             merged_cells,
             column_widths,
@@ -2418,6 +2423,7 @@ mod tests {
             sheets: vec![
                 Worksheet {
                     name: "Empleados".to_string(),
+                    state: Default::default(),
                     cells: HashMap::new(),
                     merged_cells: Vec::new(),
                     column_widths: HashMap::new(),
@@ -2434,6 +2440,7 @@ mod tests {
                 },
                 Worksheet {
                     name: "Productos".to_string(),
+                    state: Default::default(),
                     cells: HashMap::new(),
                     merged_cells: Vec::new(),
                     column_widths: HashMap::new(),

@@ -11,26 +11,64 @@ pub struct SheetRef {
     pub zip_path: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum SheetState {
+    #[default]
+    Visible,
+    Hidden,
+    VeryHidden,
+}
+
+struct SheetEntry {
+    name: String,
+    rel_id: String,
+    state: SheetState,
+}
+
+pub(crate) struct SheetMetadata {
+    pub reference: SheetRef,
+    pub state: SheetState,
+}
+
 pub fn parse_sheet_refs<R1: BufRead, R2: BufRead>(
     workbook_xml: R1,
     rels_xml: R2,
 ) -> Result<(Vec<SheetRef>, usize), OxlsxError> {
+    let (sheets, active_index) = parse_sheet_metadata(workbook_xml, rels_xml)?;
+    Ok((
+        sheets.into_iter().map(|s| s.reference).collect(),
+        active_index,
+    ))
+}
+
+pub(crate) fn parse_sheet_metadata<R1: BufRead, R2: BufRead>(
+    workbook_xml: R1,
+    rels_xml: R2,
+) -> Result<(Vec<SheetMetadata>, usize), OxlsxError> {
     let (sheet_entries, active_index) = parse_workbook(workbook_xml)?;
     let rels = parse_rels(rels_xml)?;
 
     let mut sheets = Vec::with_capacity(sheet_entries.len());
-    for (name, rel_id) in sheet_entries {
+    for SheetEntry {
+        name,
+        rel_id,
+        state,
+    } in sheet_entries
+    {
         let zip_path = rels
             .get(&rel_id)
             .cloned()
             .ok_or_else(|| OxlsxError::MissingPart(format!("workbook relationship {rel_id}")))?;
-        sheets.push(SheetRef { name, zip_path });
+        sheets.push(SheetMetadata {
+            reference: SheetRef { name, zip_path },
+            state,
+        });
     }
 
     Ok((sheets, active_index))
 }
 
-fn parse_workbook<R: BufRead>(reader: R) -> Result<(Vec<(String, String)>, usize), OxlsxError> {
+fn parse_workbook<R: BufRead>(reader: R) -> Result<(Vec<SheetEntry>, usize), OxlsxError> {
     let mut xml = Reader::from_reader(reader);
     xml.config_mut().trim_text(true);
 
@@ -44,7 +82,16 @@ fn parse_workbook<R: BufRead>(reader: R) -> Result<(Vec<(String, String)>, usize
                 b"sheet" => {
                     let rel_id = attr_value(&e, b"r:id")?.or(attr_value(&e, b"id")?);
                     if let (Some(name), Some(rel_id)) = (attr_value(&e, b"name")?, rel_id) {
-                        sheet_entries.push((name, rel_id));
+                        let state = match attr_value(&e, b"state")?.as_deref() {
+                            Some("hidden") => SheetState::Hidden,
+                            Some("veryHidden") => SheetState::VeryHidden,
+                            _ => SheetState::Visible,
+                        };
+                        sheet_entries.push(SheetEntry {
+                            name,
+                            rel_id,
+                            state,
+                        });
                     }
                 }
                 b"workbookView" => {
