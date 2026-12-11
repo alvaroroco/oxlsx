@@ -34,7 +34,7 @@ The `expect`/`unwrap` calls above assert invariants of this self-created example
 
 ## Choose eager or lazy reading
 
-Use `Workbook::open(path)` for random access, editing, or workflows requiring reported parse errors. Read via `sheet_by_name` / `sheet`, and edit via `sheet_mut(index)` or `active_mut()`; write with `set_cell`, then `save`.
+Use `Workbook::open(path)` for random access or editing. Read via `sheet_by_name` / `sheet`, and edit via `sheet_mut(index)` or `active_mut()`; write with `set_cell`, then `save`.
 
 For sequential reads of trusted large workbooks, this block can replace the body of the example's `main` (retain `Ok(())`):
 
@@ -50,8 +50,8 @@ if let Some(sheet) = wb.active() {
 ```
 
 - Rows are lazy `Vec<Cell>` items, not `Result` items: do not write `row?`.
-- Consume/drop one row iterator before opening another on the same workbook; the ZIP reader is shared through interior mutability.
-- Row-stream setup failures can become empty iteration, and XML errors can terminate iteration. Do not present successful iteration as proof that a malformed input was fully read.
+- In the published 0.2.0 API, row-stream setup failures can become empty iteration and XML errors can terminate iteration. Use eager reads when reported parse failures matter on that version.
+- On builds exposing `try_rows()` (not published 0.2.0), prefer `for row in sheet.try_rows() { let cells = row?; /* process cells */ }`. Consume the entire stream before accepting the import: even after the last row, the ZIP checksum can fail. The first error identifies the sheet and terminates the stream. With `rows()`, retain the iterator and inspect `rows.error()` after exhaustion instead.
 - Styles and shared strings are loaded up front; streaming does not imply constant total memory.
 
 ## Types and style ownership

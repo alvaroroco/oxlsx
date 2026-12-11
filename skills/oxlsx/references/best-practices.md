@@ -22,7 +22,7 @@ These examples target the repository's 0.2.0 API, not every future release. Chec
 ## Workload and failure handling
 
 - Use bounded rectangular iteration; sparse sheets with distant cells can create large materialized ranges. Python row iteration and `dataframe_to_rows` allocate lists.
-- Prefer Rust read-only iteration for sequential trusted inputs when its error-reporting limitations are acceptable. Use eager reads when explicit parsing failures matter; see [Rust guide](rust.md).
+- For sequential Rust imports, use `try_rows()` when available and propagate each error. On 0.2.0, use eager reads when explicit parsing failures matter; see [Rust guide](rust.md).
 - Do not suppress load/save exceptions or report success before checking the output. Atomic saves in 0.2.0 do not replace backups, and symbolic-link destinations are rejected.
 - Importing oxlsx does not require pandas. `dataframe_to_rows` is a value adapter, not `ExcelWriter` integration; pandas Styler and MultiIndex export are not supported here.
 
