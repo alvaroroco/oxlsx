@@ -545,6 +545,114 @@ fn readonly_open_returns_ok() {
     assert!(wb.is_ok());
 }
 
+fn readonly_fixture(xml: Option<&str>) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let mut source = ZipArchive::new(fs::File::open("samples/test.xlsx").unwrap()).unwrap();
+    let mut writer = ZipWriter::new(fs::File::create(dir.path().join("input.xlsx")).unwrap());
+    for index in 0..source.len() {
+        let entry = source.by_index(index).unwrap();
+        if entry.name() != "xl/worksheets/sheet1.xml" {
+            writer.raw_copy_file(entry).unwrap();
+        } else if let Some(xml) = xml {
+            let options =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            writer.start_file(entry.name(), options).unwrap();
+            writer.write_all(xml.as_bytes()).unwrap();
+        }
+    }
+    writer.finish().unwrap();
+    dir
+}
+
+#[test]
+fn readonly_reports_sheet_context_at_open() {
+    let missing = readonly_fixture(None);
+    let err = Workbook::open_readonly(missing.path().join("input.xlsx")).unwrap_err();
+    assert!(matches!(err, OxlsxError::MissingPart(_)));
+    assert!(err.to_string().contains("xl/worksheets/sheet1.xml"));
+    assert!(err.to_string().contains("Hoja1"), "{err}");
+
+    for xml in ["<worksheet><sheetViews></wrong>", "<worksheet>", ""] {
+        let malformed = readonly_fixture(Some(xml));
+        let err = Workbook::open_readonly(malformed.path().join("input.xlsx")).unwrap_err();
+        assert!(err.to_string().contains("Hoja1"), "{err}");
+    }
+}
+
+#[test]
+fn readonly_empty_sheet_is_clean_eof() {
+    let dir = readonly_fixture(Some("<worksheet><sheetData/></worksheet>"));
+    let wb = Workbook::open_readonly(dir.path().join("input.xlsx")).unwrap();
+    let sheet = wb.active().unwrap();
+    assert!(sheet.try_rows().next().is_none());
+    let mut rows = sheet.rows();
+    assert!(rows.next().is_none());
+    assert!(rows.error().is_none());
+}
+
+#[test]
+fn readonly_reports_one_error_after_valid_rows() {
+    for suffix in [
+        r#"<row r="2"><c r="A2"></row></sheetData></worksheet>"#,
+        r#"<row r="2"><c r="A2"><v>5"#,
+        "</sheetData></worksheet><x/>",
+        "",
+        r#"<row r="2"><c r="A2"><v>&broken;</v></c></row></sheetData></worksheet>"#,
+        r#"<row r="2"><c r="&broken;"/></row></sheetData></worksheet>"#,
+        r#"<row r="&broken;"></row></sheetData></worksheet>"#,
+    ] {
+        let xml =
+            format!(r#"<worksheet><sheetData><row r="1"><c r="A1"><v>42</v></c></row>{suffix}"#);
+        let dir = readonly_fixture(Some(&xml));
+        let wb = Workbook::open_readonly(dir.path().join("input.xlsx")).unwrap();
+        let sheet = wb.active().unwrap();
+        let mut rows = sheet.try_rows();
+        assert_eq!(
+            rows.next().unwrap().unwrap()[0].value(),
+            &Value::Number(42.0)
+        );
+        let err = rows
+            .next()
+            .expect("expected an error, not EOF")
+            .unwrap_err();
+        assert!(err.to_string().contains("Hoja1"), "{err}");
+        assert!(rows.next().is_none());
+        assert!(rows.next().is_none());
+
+        let mut legacy = sheet.rows();
+        assert_eq!(legacy.next().unwrap()[0].value(), &Value::Number(42.0));
+        assert!(legacy.next().is_none());
+        assert_eq!(legacy.error().unwrap().to_string(), err.to_string());
+        assert!(legacy.next().is_none());
+    }
+}
+
+#[test]
+fn readonly_reports_checksum_failure_after_last_row() {
+    let dir = readonly_fixture(Some(
+        r#"<worksheet><sheetData><row r="1"><c r="A1"><v>42</v></c></row></sheetData></worksheet>"#,
+    ));
+    let path = dir.path().join("input.xlsx");
+    // Change the stored XML without updating its ZIP checksum.
+    let mut bytes = fs::read(&path).unwrap();
+    let value = bytes.windows(5).position(|w| w == b"<v>42").unwrap();
+    bytes[value + 4] = b'3';
+    fs::write(&path, bytes).unwrap();
+
+    let wb = Workbook::open_readonly(path).unwrap();
+    let sheet = wb.active().unwrap();
+    let mut rows = sheet.try_rows();
+    assert_eq!(
+        rows.next().unwrap().unwrap()[0].value(),
+        &Value::Number(43.0)
+    );
+    let err = rows.next().unwrap().unwrap_err();
+    assert!(matches!(err, OxlsxError::Io(_)), "{err}");
+    assert!(err.to_string().contains("Hoja1"), "{err}");
+    assert!(err.to_string().contains("checksum"), "{err}");
+    assert!(rows.next().is_none());
+}
+
 #[test]
 fn readonly_sheetnames() {
     let wb = Workbook::open_readonly("samples/multi_sheet.xlsx").unwrap();

@@ -143,6 +143,33 @@ fn main() -> Result<(), oxlsx::OxlsxError> {
 }
 ```
 
+### Streaming reads (Rust)
+
+Use `try_rows()` when a partial import is not acceptable. Missing worksheet
+parts and errors reading initial metadata fail at `open_readonly()`. A sheet
+with no rows produces no items. A read or XML error during iteration produces
+one `Err` identifying the sheet, then the iterator stops.
+
+```rust
+use oxlsx::{OxlsxError, Workbook};
+
+fn read_report() -> Result<(), OxlsxError> {
+    let wb = Workbook::open_readonly("report.xlsx")?;
+    if let Some(sheet) = wb.active() {
+        for row in sheet.try_rows() {
+            let cells = row?;
+            println!("{} cells", cells.len());
+        }
+    }
+    Ok(())
+}
+```
+
+Consume the stream to the end before committing an import: a ZIP checksum
+error can surface after the last row. For compatibility, `rows()` still yields
+`Vec<Cell>`, not `Result`. If you use it, keep the iterator and check
+`rows.error()` after exhaustion to distinguish failure from normal EOF.
+
 ### Writing
 
 ```rust
