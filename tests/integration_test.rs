@@ -588,6 +588,112 @@ fn readonly_rows_multi_sheet() {
 }
 
 #[test]
+fn readonly_rows_beyond_64_mib() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("large.xlsx");
+    let mut source = ZipArchive::new(fs::File::open("samples/test.xlsx").unwrap()).unwrap();
+    let mut writer = ZipWriter::new(fs::File::create(&path).unwrap());
+    const SHEET: &str = "xl/worksheets/sheet1.xml";
+    for index in 0..source.len() {
+        let entry = source.by_index(index).unwrap();
+        if entry.name() != SHEET {
+            writer.raw_copy_file(entry).unwrap();
+        }
+    }
+
+    let options = SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated)
+        .compression_level(Some(1));
+    writer.start_file(SHEET, options).unwrap();
+    writer
+        .write_all(br#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#)
+        .unwrap();
+    // Keep individual cells small and the ZIP compressible. The text alone
+    // reaches 64 MiB before the final two rows, independent of XML overhead.
+    let padding = "x".repeat(16 * 1024);
+    for row in 1..=4096 {
+        write!(
+            writer,
+            r#"<row r="{row}"><c r="A{row}"><v>{row}</v></c><c r="B{row}" t="inlineStr"><is><t>{padding}</t></is></c></row>"#
+        )
+        .unwrap();
+    }
+    writer
+        .write_all(br#"<row r="4097"><c r="A4097"><v>4097</v></c></row><row r="4098"><c r="A4098"><v>99999</v></c></row></sheetData></worksheet>"#)
+        .unwrap();
+    drop(writer.finish().unwrap());
+
+    let wb = Workbook::open_readonly(&path).unwrap();
+    let ws = wb.active().unwrap();
+    let mut rows = ws.rows();
+    for expected in 1..=4097 {
+        let row = rows
+            .next()
+            .unwrap_or_else(|| panic!("missing row {expected}"));
+        assert_eq!(row[0].value(), &Value::Number(f64::from(expected)));
+        if expected == 2048 {
+            // Restarting the sheet must not move the first iterator's cursor.
+            assert_eq!(ws.rows().next().unwrap()[0].value(), &Value::Number(1.0));
+        }
+    }
+    assert_eq!(rows.next().unwrap()[0].value(), &Value::Number(99999.0));
+    assert!(rows.next().is_none());
+}
+
+#[test]
+fn readonly_interleaves_stored_and_deflated_sheets() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mixed.xlsx");
+    let mut source = ZipArchive::new(fs::File::open("samples/multi_sheet.xlsx").unwrap()).unwrap();
+    let mut writer = ZipWriter::new(fs::File::create(&path).unwrap());
+    for index in 0..source.len() {
+        let entry = source.by_index(index).unwrap();
+        let (method, sign) = match entry.name() {
+            "xl/worksheets/sheet1.xml" => (zip::CompressionMethod::Stored, -1),
+            "xl/worksheets/sheet2.xml" => (zip::CompressionMethod::Deflated, 1),
+            _ => {
+                writer.raw_copy_file(entry).unwrap();
+                continue;
+            }
+        };
+        let options = SimpleFileOptions::default().compression_method(method);
+        writer.start_file(entry.name(), options).unwrap();
+        writer
+            .write_all(br#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#)
+            .unwrap();
+        // Force multiple input buffer refills in both iterators.
+        for r in 1..=4096 {
+            write!(
+                writer,
+                r#"<row r="{r}"><c r="A{r}"><v>{}</v></c></row>"#,
+                sign * r
+            )
+            .unwrap();
+        }
+        writer.write_all(b"</sheetData></worksheet>").unwrap();
+    }
+    drop(writer.finish().unwrap());
+
+    let wb = Workbook::open_readonly(path).unwrap();
+    let first = wb.sheet(0).unwrap();
+    let second = wb.sheet(1).unwrap();
+    let mut stored = first.rows();
+    let mut deflated = second.rows();
+    for r in 1..=4096 {
+        assert_eq!(
+            stored.next().unwrap()[0].value(),
+            &Value::Number(-f64::from(r))
+        );
+        assert_eq!(
+            deflated.next().unwrap()[0].value(),
+            &Value::Number(f64::from(r))
+        );
+    }
+    assert!(stored.next().is_none());
+    assert!(deflated.next().is_none());
+}
+
+#[test]
 fn readonly_independent_iterators() {
     let wb = Workbook::open_readonly("samples/test.xlsx").unwrap();
     let ws = wb.sheet(0).unwrap();
