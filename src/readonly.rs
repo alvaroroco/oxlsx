@@ -3,25 +3,36 @@ use crate::reader::CellDecoder;
 use crate::workbook_rels::parse_sheet_refs;
 use crate::xml::attr_value;
 use crate::{Cell, OxlsxError, SharedStrings, StyleSheet};
+use flate2::CrcReader;
+use flate2::read::DeflateDecoder;
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
-use std::cell::RefCell;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Cursor, Read};
-use std::sync::Arc;
-use zip::ZipArchive;
+use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
+use std::sync::{Arc, Mutex};
 use zip::result::ZipError;
+use zip::{CompressionMethod, ZipArchive};
+
+#[derive(Debug, Clone, Copy)]
+enum SheetCompression {
+    Stored,
+    Deflated,
+}
 
 #[derive(Debug, Clone)]
 struct SheetMeta {
     name: String,
-    zip_path: String,
+    data_start: u64,
+    compressed_size: u64,
+    size: u64,
+    crc32: u32,
+    compression: SheetCompression,
     dimension_cols: Option<usize>,
 }
 
 #[derive(Debug)]
 pub struct ReadonlyWorkbook {
-    archive: Arc<RefCell<ZipArchive<File>>>,
+    file: Arc<Mutex<File>>,
     styles: Arc<StyleSheet>,
     shared_strings: Arc<Vec<String>>,
     sheet_metas: Vec<SheetMeta>,
@@ -47,59 +58,56 @@ impl ReadonlyWorkbook {
     pub fn active(&self) -> Option<ReadonlyWorksheet<'_>> {
         self.sheet(self.active_index)
     }
+}
 
-    fn streaming_rows_for_sheet(
-        &self,
-        sheet_index: usize,
-    ) -> Result<RowIter<impl BufRead + '_>, OxlsxError> {
-        let sheet_meta = self
-            .sheet_metas
-            .get(sheet_index)
-            .ok_or_else(|| OxlsxError::MissingPart(format!("sheet index {sheet_index}")))?;
+// A ZipFile borrows its archive exclusively. Keep the original file open and
+// give each iterator a logical position instead: cloned file handles would
+// share the OS cursor. Only the seek/read pair needs exclusive access.
+struct SheetCursor {
+    file: Arc<Mutex<File>>,
+    offset: u64,
+}
 
-        // Safety: borrow_mut panics if called concurrently (documented limitation).
-        // rows() is not Send, so concurrent calls require unsafe workarounds the
-        // caller would have to explicitly construct.
-        let mut archive = self.archive.borrow_mut();
-        let sheet_file = archive
-            .by_name(&sheet_meta.zip_path)
-            .map_err(|_| OxlsxError::MissingPart(sheet_meta.zip_path.clone()))?;
-
-        // We need to own the bytes because the ZipFile borrows the archive mutably.
-        // Reading into a Vec and wrapping in Cursor gives us an owned BufRead
-        // without holding the borrow across the iterator's lifetime.
-        let mut bytes = Vec::new();
-        sheet_file
-            .take(64 * 1024 * 1024) // 64 MB guard
-            .read_to_end(&mut bytes)?;
-
-        Ok(RowIter::new(
-            Cursor::new(bytes),
-            self.shared_strings.clone(),
-            self.styles.clone(),
-            sheet_meta.dimension_cols,
-        ))
+impl Read for SheetCursor {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut file = self
+            .file
+            .lock()
+            .map_err(|_| io::Error::other("worksheet file lock poisoned"))?;
+        file.seek(SeekFrom::Start(self.offset))?;
+        let n = file.read(buf)?;
+        self.offset += n as u64;
+        Ok(n)
     }
+}
 
-    #[cfg(test)]
-    pub(crate) fn new_stub() -> Self {
-        let file = File::open("samples/test.xlsx")
-            .expect("samples/test.xlsx should exist for readonly stub test");
-        let archive = ZipArchive::new(file).expect("test fixture should be a valid zip");
-        #[allow(clippy::arc_with_non_send_sync)]
-        let archive = Arc::new(RefCell::new(archive));
+// Bound input to one ZIP entry and check its uncompressed length and CRC
+// without retaining the decompressed bytes.
+struct SheetReader {
+    inner: CrcReader<Box<dyn Read + Send + Sync>>,
+    remaining: u64,
+    crc32: u32,
+}
 
-        Self {
-            archive,
-            styles: Arc::new(StyleSheet::default()),
-            shared_strings: Arc::new(Vec::new()),
-            sheet_metas: vec![SheetMeta {
-                name: "Sheet1".to_string(),
-                zip_path: "xl/worksheets/sheet1.xml".to_string(),
-                dimension_cols: None,
-            }],
-            active_index: 0,
+impl Read for SheetReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
         }
+        let n = self.inner.read(buf)?;
+        self.remaining = self.remaining.checked_sub(n as u64).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "worksheet exceeds ZIP entry size",
+            )
+        })?;
+        if n == 0 && (self.remaining != 0 || self.inner.crc().sum() != self.crc32) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "worksheet ZIP entry size or checksum mismatch",
+            ));
+        }
+        Ok(n)
     }
 }
 
@@ -118,17 +126,36 @@ impl<'a> ReadonlyWorksheet<'a> {
             .unwrap_or_default()
     }
 
+    /// Stream rows directly from the ZIP entry. Each iterator has its own decoder.
     pub fn rows(&self) -> RowIter<impl BufRead + '_> {
-        self.workbook
-            .streaming_rows_for_sheet(self.sheet_index)
-            .unwrap_or_else(|_| RowIter::empty())
+        let sheet = &self.workbook.sheet_metas[self.sheet_index];
+        let input = SheetCursor {
+            file: Arc::clone(&self.workbook.file),
+            offset: sheet.data_start,
+        }
+        .take(sheet.compressed_size);
+        let decoded: Box<dyn Read + Send + Sync> = match sheet.compression {
+            SheetCompression::Stored => Box::new(input),
+            SheetCompression::Deflated => Box::new(DeflateDecoder::new(input)),
+        };
+        let reader = SheetReader {
+            inner: CrcReader::new(decoded),
+            remaining: sheet.size,
+            crc32: sheet.crc32,
+        };
+        RowIter::new(
+            BufReader::new(reader),
+            Arc::clone(&self.workbook.shared_strings),
+            Arc::clone(&self.workbook.styles),
+            sheet.dimension_cols,
+        )
     }
 }
 
 /// A lazy row iterator that parses one row per `next()` call from an XML stream.
 /// No cells are parsed until the caller drives the iterator.
 pub struct RowIter<R: BufRead> {
-    xml: Option<Reader<R>>,
+    xml: Reader<R>,
     decoder: CellDecoder,
     styles: Arc<StyleSheet>,
     dimension_cols: Option<usize>,
@@ -149,34 +176,13 @@ impl<R: BufRead> RowIter<R> {
         let mut xml = Reader::from_reader(reader);
         xml.config_mut().trim_text(true);
         Self {
-            xml: Some(xml),
+            xml,
             decoder: CellDecoder::new_arc(shared_strings),
             styles,
             dimension_cols,
             buf: Vec::new(),
             row_cells: Vec::new(),
             done: false,
-            current_row_num: 0,
-            in_row: false,
-        }
-    }
-
-    fn empty() -> Self
-    where
-        R: BufRead,
-    {
-        // This path is unreachable in practice but needed for type inference
-        // when RowIter<impl BufRead> appears in the error path.
-        // We set done=true so next() immediately returns None.
-        // The xml field is None in this sentinel state.
-        Self {
-            xml: None,
-            decoder: CellDecoder::new(&[]),
-            styles: Arc::new(StyleSheet::default()),
-            dimension_cols: None,
-            buf: Vec::new(),
-            row_cells: Vec::new(),
-            done: true,
             current_row_num: 0,
             in_row: false,
         }
@@ -190,7 +196,7 @@ impl<R: BufRead> Iterator for RowIter<R> {
         if self.done {
             return None;
         }
-        let xml = self.xml.as_mut()?;
+        let xml = &mut self.xml;
 
         loop {
             self.buf.clear();
@@ -355,20 +361,28 @@ pub(crate) fn open_readonly<P: AsRef<std::path::Path>>(
         let sheet_file = archive
             .by_name(&sheet_ref.zip_path)
             .map_err(|_| OxlsxError::MissingPart(sheet_ref.zip_path.clone()))?;
-        let dimension_cols = parse_sheet_dimension(BufReader::new(sheet_file))?;
-
+        let compression = match sheet_file.compression() {
+            CompressionMethod::Stored => SheetCompression::Stored,
+            CompressionMethod::Deflated => SheetCompression::Deflated,
+            other => {
+                return Err(OxlsxError::InvalidFormat(format!(
+                    "unsupported worksheet compression: {other:?}"
+                )));
+            }
+        };
         sheet_metas.push(SheetMeta {
             name: sheet_ref.name,
-            zip_path: sheet_ref.zip_path,
-            dimension_cols,
+            data_start: sheet_file.data_start(),
+            compressed_size: sheet_file.compressed_size(),
+            size: sheet_file.size(),
+            crc32: sheet_file.crc32(),
+            compression,
+            dimension_cols: parse_sheet_dimension(BufReader::new(sheet_file))?,
         });
     }
 
-    #[allow(clippy::arc_with_non_send_sync)]
-    let archive = Arc::new(RefCell::new(archive));
-
     Ok(ReadonlyWorkbook {
-        archive,
+        file: Arc::new(Mutex::new(archive.into_inner())),
         styles,
         shared_strings: Arc::new(shared_strings),
         sheet_metas,
@@ -457,7 +471,7 @@ pub(crate) fn parse_rows_from_xml_for_test(xml: &str) -> Vec<Vec<Cell>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ReadonlyWorkbook, ReadonlyWorksheet, streaming_rows_from_xml};
+    use super::{ReadonlyWorksheet, streaming_rows_from_xml};
     use crate::Value;
     use std::sync::Arc;
 
@@ -500,16 +514,16 @@ mod tests {
     }
 
     #[test]
-    fn readonly_stub_types_compile_and_instantiate() {
-        let workbook = ReadonlyWorkbook::new_stub();
+    fn readonly_worksheet_exposes_metadata_and_rows() {
+        let workbook = super::open_readonly("samples/test.xlsx").unwrap();
         let worksheet: ReadonlyWorksheet<'_> = workbook
             .sheet(0)
-            .expect("stub workbook should expose one sheet");
+            .expect("sample workbook should expose one sheet");
         let mut rows = worksheet.rows();
 
-        assert_eq!(worksheet.title(), "Sheet1");
-        assert_eq!(workbook.sheetnames(), vec!["Sheet1"]);
-        assert_eq!(workbook.active().expect("active sheet").title(), "Sheet1");
+        assert_eq!(worksheet.title(), "Hoja1");
+        assert_eq!(workbook.sheetnames(), vec!["Hoja1"]);
+        assert_eq!(workbook.active().expect("active sheet").title(), "Hoja1");
         assert!(rows.next().is_some());
     }
 
