@@ -586,6 +586,60 @@ fn phase4_round_trip_fill() {
 }
 
 #[test]
+fn styled_blank_survives_an_unrelated_edit() {
+    let dir = readonly_fixture(Some(
+        r#"<worksheet><sheetData><row r="2"><c r="B2" s="1"/><c r="C2" s="0"/><c r="D2"/></row></sheetData></worksheet>"#,
+    ));
+    let mut wb = Workbook::open(dir.path().join("input.xlsx")).unwrap();
+    let sheet = wb.active_mut().unwrap();
+    let blank = sheet.cell("B2").unwrap();
+    assert_eq!(blank.value(), &Value::Empty);
+    assert!(blank.font().unwrap().bold);
+    assert_eq!(blank.fill().unwrap().fg_color, Some(Color::Indexed(2)));
+    assert!(sheet.cell("C2").is_none());
+    assert!(sheet.cell("D2").is_none());
+
+    sheet.set_cell("A1", "Edited");
+    let path = dir.path().join("edited.xlsx");
+    wb.save(&path).unwrap();
+    let xml = read_zip_entry(&path, "xl/worksheets/sheet1.xml");
+    assert!(xml.contains(r#"<c r="B2" s="1"/>"#), "{xml}");
+    let reopened = Workbook::open(&path).unwrap();
+    let sheet = reopened.active().unwrap();
+    assert_eq!(sheet.cell("A1").unwrap().text(), Some("Edited"));
+    let blank = sheet.cell("B2").unwrap();
+    assert_eq!(blank.value(), &Value::Empty);
+    assert!(blank.font().unwrap().bold);
+    assert_eq!(blank.fill().unwrap().fg_color, Some(Color::Indexed(2)));
+}
+
+#[test]
+fn styled_blank_writes_only_non_default_styles() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("blank.xlsx");
+    let mut wb = Workbook::new();
+    let sheet = wb.active_mut().unwrap();
+    let fill = Fill {
+        pattern_type: "solid".into(),
+        fg_color: Some(Color::Argb("FFFF0000".into())),
+        bg_color: None,
+    };
+    sheet.set_cell_fill("B2", fill.clone());
+    sheet.set_cell_fill("C2", Fill::default());
+    sheet.set_cell("A3", Value::Empty);
+    wb.save(&path).unwrap();
+
+    let xml = read_zip_entry(&path, "xl/worksheets/sheet1.xml");
+    assert!(xml.contains(r#"<c r="B2" s="1"/>"#), "{xml}");
+    assert!(!xml.contains(r#"r="C2""#));
+    assert!(!xml.contains(r#"<row r="3""#));
+    let reopened = Workbook::open(&path).unwrap();
+    let blank = reopened.active().unwrap().cell("B2").unwrap();
+    assert_eq!(blank.value(), &Value::Empty);
+    assert_eq!(blank.fill(), Some(&fill));
+}
+
+#[test]
 fn phase4_round_trip_multi_sheet() {
     let path = temp_path("oxlsx_rt_multi.xlsx");
     let mut wb = Workbook::new();

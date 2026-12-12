@@ -180,6 +180,9 @@ Editing cells and saving an existing workbook preserves sheet order, the active
 tab, and each sheet's visibility (`visible`, `hidden`, or `veryHidden`). New
 workbooks start with the first sheet active and new sheets are visible.
 
+Blank cells with a non-default style keep their formatting when saved. They
+remain blank (`Value::Empty` in Rust, `None` in Python), not empty strings.
+
 ```rust
 use oxlsx::{Color, Fill, Font, Workbook};
 
