@@ -145,6 +145,10 @@ fn main() -> Result<(), oxlsx::OxlsxError> {
 
 ### Streaming reads (Rust)
 
+Like `Workbook::open()`, both `rows()` and `try_rows()` return formula text as
+`Value::Formula` without a leading `=`. They do not evaluate formulas or
+replace them with cached results.
+
 Use `try_rows()` when a partial import is not acceptable. Missing worksheet
 parts and errors reading initial metadata fail at `open_readonly()`. A sheet
 with no rows produces no items. A read or XML error during iteration produces

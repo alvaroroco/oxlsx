@@ -295,6 +295,9 @@ impl<R: BufRead> RowIter<R> {
                 Event::Start(ref e) if e.local_name().as_ref() == b"v" => {
                     self.decoder.start_value();
                 }
+                Event::Start(ref e) if e.local_name().as_ref() == b"f" => {
+                    self.decoder.start_formula();
+                }
                 Event::Start(ref e)
                     if self.decoder.in_inline_str() && e.local_name().as_ref() == b"is" =>
                 {
@@ -313,11 +316,17 @@ impl<R: BufRead> RowIter<R> {
                 Event::Text(ref t) if self.decoder.in_value() => {
                     self.decoder.push_value_text(&t.unescape()?);
                 }
+                Event::Text(ref t) if self.decoder.in_formula() => {
+                    self.decoder.push_formula_text(&t.unescape()?);
+                }
                 Event::Text(ref t) if self.decoder.in_inline_text() => {
                     self.decoder.push_inline_text(&t.unescape()?);
                 }
                 Event::End(ref e) if e.local_name().as_ref() == b"v" => {
                     self.decoder.end_value(&self.styles);
+                }
+                Event::End(ref e) if e.local_name().as_ref() == b"f" => {
+                    self.decoder.end_formula();
                 }
                 Event::End(ref e) if e.local_name().as_ref() == b"t" => {
                     self.decoder.end_inline_text();
