@@ -657,6 +657,58 @@ fn readonly_empty_sheet_is_clean_eof() {
 }
 
 #[test]
+fn readonly_formulas_match_eager_with_and_without_cached_values() {
+    let dir = readonly_fixture(Some(
+        r#"<worksheet><sheetData><row r="1">
+            <c r="A1"><f>1+1</f></c>
+            <c r="B1"><f>1+1</f><v>2</v></c>
+            <c r="C1"><v>42</v></c>
+            <c r="D1"><f>6*7</f><v>91</v></c>
+        </row></sheetData></worksheet>"#,
+    ));
+    let path = dir.path().join("input.xlsx");
+    let eager = Workbook::open(&path).unwrap();
+    let sheet = eager.active().unwrap();
+    let expected = ["A1", "B1", "C1", "D1"].map(|coord| sheet.cell(coord).unwrap().value());
+    assert_eq!(
+        expected,
+        [
+            &Value::Formula("1+1".into()),
+            &Value::Formula("1+1".into()),
+            &Value::Number(42.0),
+            &Value::Formula("6*7".into()),
+        ]
+    );
+
+    let wb = Workbook::open_readonly(&path).unwrap();
+    let sheet = wb.active().unwrap();
+    let mut rows = sheet.try_rows();
+    let row = rows.next().unwrap().unwrap();
+    assert_eq!(
+        row.iter().map(|cell| cell.value()).collect::<Vec<_>>(),
+        expected
+    );
+    assert!(rows.next().is_none());
+}
+
+#[test]
+fn readonly_formula_round_trip_preserves_exact_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("formula.xlsx");
+    let formula = Value::Formula(r#"IF(B1<2,"A&B","C")"#.into());
+    let mut wb = Workbook::new();
+    wb.active_mut().unwrap().set_cell("A1", formula.clone());
+    wb.save(&path).unwrap();
+
+    let wb = Workbook::open_readonly(&path).unwrap();
+    let sheet = wb.active().unwrap();
+    let mut rows = sheet.rows();
+    assert_eq!(rows.next().unwrap()[0].value(), &formula);
+    assert!(rows.next().is_none());
+    assert!(rows.error().is_none());
+}
+
+#[test]
 fn readonly_reports_one_error_after_valid_rows() {
     for suffix in [
         r#"<row r="2"><c r="A2"></row></sheetData></worksheet>"#,
@@ -664,6 +716,7 @@ fn readonly_reports_one_error_after_valid_rows() {
         "</sheetData></worksheet><x/>",
         "",
         r#"<row r="2"><c r="A2"><v>&broken;</v></c></row></sheetData></worksheet>"#,
+        r#"<row r="2"><c r="A2"><f>&broken;</f></c></row></sheetData></worksheet>"#,
         r#"<row r="2"><c r="&broken;"/></row></sheetData></worksheet>"#,
         r#"<row r="&broken;"></row></sheetData></worksheet>"#,
     ] {
