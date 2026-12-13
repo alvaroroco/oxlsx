@@ -1392,6 +1392,131 @@ def test_self_closing_styled_blank_survives_edit(tmp_path):
     assert len(cells[1]) == 0 and cells[1].get("t") in (None, "n")
 
 
+@pytest.mark.parametrize("mode", ["shared", "inline"])
+def test_significant_whitespace_round_trip_with_openpyxl(tmp_path, mode):
+    from xml.etree import ElementTree
+
+    xml_space = "{http://www.w3.org/XML/1998/namespace}space"
+    cases = [
+        ("A1", " 001", True),
+        ("B1", "001 ", True),
+        ("C1", " 001 ", True),
+        ("D1", "   ", True),
+        ("E1", "hello world", False),
+        ("F1", "plain", False),
+    ]
+
+    if mode == "shared":
+        sst_items = "\n".join(
+            f'  <si>\n    <t{" xml:space=\"preserve\"" if preserve else ""}>{text}</t>\n  </si>'
+            for _, text, preserve in cases
+        )
+        sst_xml = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+            f'<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="{len(cases)}" uniqueCount="{len(cases)}">\n'
+            f"{sst_items}\n"
+            "</sst>\n"
+        ).encode("utf-8")
+        cell_xml = "\n".join(
+            f'      <c r="{coord}" t="s">\n        <v> {idx} </v>\n      </c>'
+            for idx, (coord, _, _) in enumerate(cases)
+        )
+    else:
+        sst_xml = None
+        cell_xml = "\n".join(
+            f'      <c r="{coord}" t="inlineStr">\n'
+            "        <is>\n"
+            f'          <t{" xml:space=\"preserve\"" if preserve else ""}>{text}</t>\n'
+            "        </is>\n"
+            "      </c>"
+            for coord, text, preserve in cases
+        )
+
+    sheet_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">\n'
+        "  <sheetData>\n"
+        '    <row r="1">\n'
+        f"{cell_xml}\n"
+        '      <c r="G1">\n        <v>\n          42.5\n        </v>\n      </c>\n'
+        "    </row>\n"
+        "  </sheetData>\n"
+        "</worksheet>\n"
+    ).encode("utf-8")
+
+    source = tmp_path / f"source_{mode}.xlsx"
+    with zipfile.ZipFile("samples/test.xlsx") as src, zipfile.ZipFile(source, "w") as dst:
+        for name in src.namelist():
+            if name == "xl/worksheets/sheet1.xml":
+                dst.writestr(name, sheet_xml)
+            elif name == "xl/sharedStrings.xml":
+                if sst_xml is not None:
+                    dst.writestr(name, sst_xml)
+            else:
+                dst.writestr(name, src.read(name))
+
+    expected_row = [text for _, text, _ in cases] + [42.5]
+
+    wb_eager = oxlsx.load_workbook(str(source))
+    ws_eager = wb_eager.active
+    assert [ws_eager[coord].value for coord, _, _ in cases] + [ws_eager["G1"].value] == expected_row
+
+    saved = tmp_path / f"saved_{mode}.xlsx"
+    wb_eager.save(str(saved))
+
+    with zipfile.ZipFile(saved) as out_zip:
+        sst_root = ElementTree.fromstring(out_zip.read("xl/sharedStrings.xml"))
+    t_by_text = {t.text: t.get(xml_space) for t in sst_root.findall(".//{*}t")}
+    for _, text, preserve in cases:
+        assert t_by_text[text] == ("preserve" if preserve else None)
+
+    opy_wb = openpyxl.load_workbook(saved)
+    opy_ws = opy_wb.active
+    assert [opy_ws[coord].value for coord, _, _ in cases] + [opy_ws["G1"].value] == expected_row
+
+    opy_ro = openpyxl.load_workbook(saved, read_only=True)
+    assert list(opy_ro.active.iter_rows(values_only=True)) == [tuple(expected_row)]
+    opy_ro.close()
+
+    ox_saved = oxlsx.load_workbook(str(saved))
+    assert [ox_saved.active[coord].value for coord, _, _ in cases] + [ox_saved.active["G1"].value] == expected_row
+
+
+def test_new_workbook_preserves_significant_whitespace_with_openpyxl(tmp_path):
+    from xml.etree import ElementTree
+
+    xml_space = "{http://www.w3.org/XML/1998/namespace}space"
+    cases = [
+        ("A1", " 001", True),
+        ("B1", "001 ", True),
+        ("C1", " 001 ", True),
+        ("D1", "   ", True),
+        ("E1", "hello world", False),
+        ("F1", "plain", False),
+    ]
+    wb = oxlsx.Workbook()
+    ws = wb.active
+    for coord, text, _ in cases:
+        ws[coord] = text
+    ws["G1"] = 42.5
+
+    path = tmp_path / "new_whitespace.xlsx"
+    wb.save(str(path))
+
+    with zipfile.ZipFile(path) as out_zip:
+        sst_root = ElementTree.fromstring(out_zip.read("xl/sharedStrings.xml"))
+    t_by_text = {t.text: t.get(xml_space) for t in sst_root.findall(".//{*}t")}
+    for _, text, preserve in cases:
+        assert t_by_text[text] == ("preserve" if preserve else None)
+
+    expected_row = [text for _, text, _ in cases] + [42.5]
+    opy_wb = openpyxl.load_workbook(path)
+    assert [opy_wb.active[coord].value for coord, _, _ in cases] + [opy_wb.active["G1"].value] == expected_row
+
+    ox_wb = oxlsx.load_workbook(str(path))
+    assert [ox_wb.active[coord].value for coord, _, _ in cases] + [ox_wb.active["G1"].value] == expected_row
+
+
 # ---------------------------------------------------------------------------
 # Phase 10 (real) — bulk-write parity: append (list/dict), insert/delete rows,
 # move_range. Each test runs the SAME op sequence against openpyxl and oxlsx

@@ -1489,7 +1489,7 @@ fn parse_sheet<R: BufRead>(
     shared_strings: &[String],
 ) -> Result<(Worksheet, Vec<RawHyperlink>), OxlsxError> {
     let mut xml = Reader::from_reader(reader);
-    xml.config_mut().trim_text(true);
+    xml.config_mut().trim_text(false);
 
     let mut buf = Vec::new();
     let mut decoder = CellDecoder::new(shared_strings);
@@ -1710,7 +1710,9 @@ fn parse_conditional_formatting<R: BufRead>(
             }
             Event::Text(t) => {
                 if capture_depth > 0 {
-                    unmodeled.write_event(Event::Text(t))?;
+                    if !t.as_ref().iter().all(u8::is_ascii_whitespace) {
+                        unmodeled.write_event(Event::Text(t))?;
+                    }
                 } else if in_formula {
                     cur_formula.push_str(&t.unescape()?);
                 }
@@ -1724,7 +1726,14 @@ fn parse_conditional_formatting<R: BufRead>(
                         b"formula" if in_formula => {
                             in_formula = false;
                             if let Some(rule) = cur.as_mut() {
-                                rule.formulas.push(std::mem::take(&mut cur_formula));
+                                let trimmed = cur_formula.trim();
+                                let formula = if trimmed.len() == cur_formula.len() {
+                                    std::mem::take(&mut cur_formula)
+                                } else {
+                                    trimmed.to_string()
+                                };
+                                cur_formula.clear();
+                                rule.formulas.push(formula);
                             }
                         }
                         b"cfRule" => {
@@ -1938,17 +1947,16 @@ impl CellDecoder {
                 return;
             }
 
+            let raw = self.value_text.trim();
             let mut value = match builder.cell_type.as_str() {
-                "s" => self
-                    .value_text
+                "s" => raw
                     .parse::<usize>()
                     .ok()
                     .and_then(|i| self.shared_strings.get(i))
                     .map(|s| Value::String(s.to_string()))
                     .unwrap_or(Value::Empty),
-                "b" => Value::Bool(self.value_text == "1"),
-                _ => self
-                    .value_text
+                "b" => Value::Bool(raw == "1"),
+                _ => raw
                     .parse::<f64>()
                     .map(Value::Number)
                     .unwrap_or(Value::Empty),
@@ -1987,10 +1995,16 @@ impl CellDecoder {
 
     pub(crate) fn end_formula(&mut self) {
         self.in_formula = false;
-        if let Some(builder) = self.current.as_mut()
-            && !builder.formula_text.is_empty()
-        {
-            builder.value = Value::Formula(mem::take(&mut builder.formula_text));
+        if let Some(builder) = self.current.as_mut() {
+            let trimmed = builder.formula_text.trim();
+            if !trimmed.is_empty() {
+                builder.value = if trimmed.len() == builder.formula_text.len() {
+                    Value::Formula(mem::take(&mut builder.formula_text))
+                } else {
+                    Value::Formula(trimmed.to_string())
+                };
+            }
+            builder.formula_text.clear();
         }
     }
 

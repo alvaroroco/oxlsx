@@ -762,12 +762,278 @@ fn readonly_formula_round_trip_preserves_exact_text() {
     assert!(rows.error().is_none());
 }
 
+fn sheet_and_sst_fixture(sheet_xml: &str, shared_strings_xml: Option<&str>) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let mut source = ZipArchive::new(fs::File::open("samples/test.xlsx").unwrap()).unwrap();
+    let mut writer = ZipWriter::new(fs::File::create(dir.path().join("input.xlsx")).unwrap());
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for index in 0..source.len() {
+        let entry = source.by_index(index).unwrap();
+        match entry.name() {
+            "xl/worksheets/sheet1.xml" => {
+                writer.start_file(entry.name(), options).unwrap();
+                writer.write_all(sheet_xml.as_bytes()).unwrap();
+            }
+            "xl/sharedStrings.xml" => {
+                if let Some(sst_xml) = shared_strings_xml {
+                    writer.start_file(entry.name(), options).unwrap();
+                    writer.write_all(sst_xml.as_bytes()).unwrap();
+                }
+            }
+            _ => writer.raw_copy_file(entry).unwrap(),
+        }
+    }
+    writer.finish().unwrap();
+    dir
+}
+
+#[test]
+fn shared_string_whitespace_preserved_in_eager_and_readonly() {
+    let sst_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="7" uniqueCount="7">
+  <si>
+    <t xml:space="preserve"> 001</t>
+  </si>
+  <si>
+    <t xml:space="preserve">001 </t>
+  </si>
+  <si>
+    <t xml:space="preserve"> 001 </t>
+  </si>
+  <si>
+    <t xml:space="preserve">   </t>
+  </si>
+  <si>
+    <t>hello world</t>
+  </si>
+  <si>
+    <t>plain</t>
+  </si>
+  <si>
+    <r><t xml:space="preserve">foo </t></r>
+    <r><t>bar</t></r>
+  </si>
+</sst>
+"#;
+    let sheet_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1" t="s">
+        <v> 0 </v>
+      </c>
+      <c r="B1" t="s">
+        <v>1</v>
+      </c>
+      <c r="C1" t="s">
+        <v>2</v>
+      </c>
+      <c r="D1" t="s">
+        <v>3</v>
+      </c>
+      <c r="E1" t="s">
+        <v>4</v>
+      </c>
+      <c r="F1" t="s">
+        <v>5</v>
+      </c>
+      <c r="G1" t="s">
+        <v>6</v>
+      </c>
+      <c r="H1">
+        <v>
+          42.5
+        </v>
+      </c>
+      <c r="I1" t="b">
+        <v> 1 </v>
+      </c>
+    </row>
+  </sheetData>
+</worksheet>
+"#;
+    let dir = sheet_and_sst_fixture(sheet_xml, Some(sst_xml));
+    let path = dir.path().join("input.xlsx");
+
+    let expected = vec![
+        Value::String(" 001".into()),
+        Value::String("001 ".into()),
+        Value::String(" 001 ".into()),
+        Value::String("   ".into()),
+        Value::String("hello world".into()),
+        Value::String("plain".into()),
+        Value::String("foo bar".into()),
+        Value::Number(42.5),
+        Value::Bool(true),
+    ];
+    let coords = ["A1", "B1", "C1", "D1", "E1", "F1", "G1", "H1", "I1"];
+
+    let eager = Workbook::open(&path).unwrap();
+    let sheet = eager.active().unwrap();
+    let actual_eager: Vec<Value> = coords
+        .iter()
+        .map(|coord| sheet.cell(coord).unwrap().value().clone())
+        .collect();
+    assert_eq!(actual_eager, expected);
+
+    let readonly = Workbook::open_readonly(&path).unwrap();
+    let ro_sheet = readonly.active().unwrap();
+    let mut rows = ro_sheet.try_rows();
+    let row = rows.next().unwrap().unwrap();
+    let actual_ro: Vec<Value> = row.iter().map(|cell| cell.value().clone()).collect();
+    assert_eq!(actual_ro, expected);
+    assert!(rows.next().is_none());
+}
+
+#[test]
+fn inline_string_whitespace_preserved_in_eager_and_readonly() {
+    let sheet_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1" t="inlineStr">
+        <is>
+          <t xml:space="preserve"> 001</t>
+        </is>
+      </c>
+      <c r="B1" t="inlineStr">
+        <is>
+          <t xml:space="preserve">001 </t>
+        </is>
+      </c>
+      <c r="C1" t="inlineStr">
+        <is>
+          <t xml:space="preserve"> 001 </t>
+        </is>
+      </c>
+      <c r="D1" t="inlineStr">
+        <is>
+          <t xml:space="preserve">   </t>
+        </is>
+      </c>
+      <c r="E1" t="inlineStr">
+        <is>
+          <t>hello world</t>
+        </is>
+      </c>
+      <c r="F1" t="inlineStr">
+        <is>
+          <t>plain</t>
+        </is>
+      </c>
+      <c r="G1" t="inlineStr">
+        <is>
+          <r>
+            <t xml:space="preserve">foo </t>
+          </r>
+          <r>
+            <t>bar</t>
+          </r>
+        </is>
+      </c>
+      <c r="H1">
+        <v>
+          42.5
+        </v>
+      </c>
+    </row>
+  </sheetData>
+</worksheet>
+"#;
+    let dir = sheet_and_sst_fixture(sheet_xml, None);
+    let path = dir.path().join("input.xlsx");
+
+    let expected = vec![
+        Value::String(" 001".into()),
+        Value::String("001 ".into()),
+        Value::String(" 001 ".into()),
+        Value::String("   ".into()),
+        Value::String("hello world".into()),
+        Value::String("plain".into()),
+        Value::String("foo bar".into()),
+        Value::Number(42.5),
+    ];
+    let coords = ["A1", "B1", "C1", "D1", "E1", "F1", "G1", "H1"];
+
+    let eager = Workbook::open(&path).unwrap();
+    let sheet = eager.active().unwrap();
+    let actual_eager: Vec<Value> = coords
+        .iter()
+        .map(|coord| sheet.cell(coord).unwrap().value().clone())
+        .collect();
+    assert_eq!(actual_eager, expected);
+
+    let readonly = Workbook::open_readonly(&path).unwrap();
+    let ro_sheet = readonly.active().unwrap();
+    let mut rows = ro_sheet.try_rows();
+    let row = rows.next().unwrap().unwrap();
+    let actual_ro: Vec<Value> = row.iter().map(|cell| cell.value().clone()).collect();
+    assert_eq!(actual_ro, expected);
+    assert!(rows.next().is_none());
+}
+
+#[test]
+fn writer_emits_xml_space_preserve_only_when_required_and_round_trips() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("whitespace.xlsx");
+
+    let cases = [
+        ("A1", " 001", true),
+        ("B1", "001 ", true),
+        ("C1", " 001 ", true),
+        ("D1", "   ", true),
+        ("E1", "hello world", false),
+        ("F1", "plain", false),
+    ];
+
+    let mut wb = Workbook::new();
+    {
+        let ws = wb.active_mut().unwrap();
+        for &(coord, text, _) in &cases {
+            ws.set_cell(coord, text);
+        }
+        ws.set_cell("G1", 42.5_f64);
+    }
+    wb.save(&path).unwrap();
+
+    let sst_xml = read_zip_entry(&path, "xl/sharedStrings.xml");
+    for &(_, text, needs_preserve) in &cases {
+        let expected_tag = if needs_preserve {
+            format!(r#"<t xml:space="preserve">{text}</t>"#)
+        } else {
+            format!("<t>{text}</t>")
+        };
+        assert!(
+            sst_xml.contains(&expected_tag),
+            "expected {expected_tag:?} in sharedStrings.xml: {sst_xml}"
+        );
+    }
+
+    let eager = Workbook::open(&path).unwrap();
+    let ws = eager.active().unwrap();
+    for &(coord, text, _) in &cases {
+        assert_eq!(ws.cell(coord).unwrap().text(), Some(text));
+    }
+    assert_eq!(ws.cell("G1").unwrap().value(), &Value::Number(42.5));
+
+    let readonly = Workbook::open_readonly(&path).unwrap();
+    let ro_sheet = readonly.active().unwrap();
+    let mut rows = ro_sheet.try_rows();
+    let row = rows.next().unwrap().unwrap();
+    for (idx, &(_, text, _)) in cases.iter().enumerate() {
+        assert_eq!(row[idx].text(), Some(text));
+    }
+    assert_eq!(row[cases.len()].value(), &Value::Number(42.5));
+    assert!(rows.next().is_none());
+}
+
 #[test]
 fn readonly_reports_one_error_after_valid_rows() {
     for suffix in [
         r#"<row r="2"><c r="A2"></row></sheetData></worksheet>"#,
         r#"<row r="2"><c r="A2"><v>5"#,
         "</sheetData></worksheet><x/>",
+        "</sheetData></worksheet>junk",
         "",
         r#"<row r="2"><c r="A2"><v>&broken;</v></c></row></sheetData></worksheet>"#,
         r#"<row r="2"><c r="A2"><f>&broken;</f></c></row></sheetData></worksheet>"#,

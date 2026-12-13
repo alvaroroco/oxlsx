@@ -10,7 +10,7 @@ pub struct SharedStrings(Vec<String>);
 impl SharedStrings {
     pub fn parse<R: BufRead>(reader: R) -> Result<Self, OxlsxError> {
         let mut xml = Reader::from_reader(reader);
-        xml.config_mut().trim_text(true);
+        xml.config_mut().trim_text(false);
 
         let mut buf = Vec::new();
         let mut values = Vec::new();
@@ -95,6 +95,53 @@ mod tests {
         let xml = r#"<sst uniqueCount="1" xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><r><t>foo</t></r><r><t>bar</t></r></si></sst>"#;
         let shared = SharedStrings::parse(Cursor::new(xml.as_bytes())).unwrap();
         assert_eq!(shared.as_slice(), &["foobar"]);
+    }
+
+    #[test]
+    fn preserves_significant_whitespace_and_ignores_xml_indentation() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<sst uniqueCount="7" xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <si>
+    <t xml:space="preserve"> 001</t>
+  </si>
+  <si>
+    <t xml:space="preserve">001 </t>
+  </si>
+  <si>
+    <t xml:space="preserve"> 001 </t>
+  </si>
+  <si>
+    <t xml:space="preserve">   </t>
+  </si>
+  <si>
+    <t>hello world</t>
+  </si>
+  <si>
+    <t>plain</t>
+  </si>
+  <si>
+    <r>
+      <t xml:space="preserve">foo </t>
+    </r>
+    <r>
+      <t>bar</t>
+    </r>
+  </si>
+</sst>
+"#;
+        let shared = SharedStrings::parse(Cursor::new(xml.as_bytes())).unwrap();
+        assert_eq!(
+            shared.as_slice(),
+            &[
+                " 001",
+                "001 ",
+                " 001 ",
+                "   ",
+                "hello world",
+                "plain",
+                "foo bar",
+            ]
+        );
     }
 
     #[test]

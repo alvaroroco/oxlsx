@@ -206,7 +206,7 @@ impl<R: BufRead> RowIter<R> {
         sheet_name: String,
     ) -> Self {
         let mut xml = Reader::from_reader(reader);
-        xml.config_mut().trim_text(true);
+        xml.config_mut().trim_text(false);
         Self {
             xml,
             decoder: CellDecoder::new_arc(shared_strings),
@@ -253,6 +253,13 @@ impl<R: BufRead> RowIter<R> {
                 match event {
                     Event::Eof => return Ok(None),
                     Event::Comment(_) | Event::PI(_) => continue,
+                    Event::Text(ref t)
+                        if t.as_ref()
+                            .iter()
+                            .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n')) =>
+                    {
+                        continue;
+                    }
                     _ => return Err(OxlsxError::InvalidFormat("content after worksheet".into())),
                 }
             }

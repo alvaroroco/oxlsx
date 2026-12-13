@@ -183,6 +183,10 @@ workbooks start with the first sheet active and new sheets are visible.
 Blank cells with a non-default style keep their formatting when saved. They
 remain blank (`Value::Empty` in Rust, `None` in Python), not empty strings.
 
+Significant leading, trailing, and whitespace-only text in shared and inline
+strings is preserved across eager reads, streaming reads, and saves, emitting
+`xml:space="preserve"` on shared-string entries when required.
+
 ```rust
 use oxlsx::{Color, Fill, Font, Workbook};
 
