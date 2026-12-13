@@ -1508,6 +1508,14 @@ fn parse_sheet<R: BufRead>(
             Event::Start(e) if e.local_name().as_ref() == b"c" => {
                 decoder.start_cell(&e)?;
             }
+            Event::Empty(e) if e.local_name().as_ref() == b"c" => {
+                decoder.start_cell(&e)?;
+                if let Some(cell) = decoder.finish_cell(Arc::clone(&styles))
+                    && cell.style_id() != StyleId::default()
+                {
+                    cells.insert(cell.reference().to_string(), cell);
+                }
+            }
             Event::Start(e) if e.local_name().as_ref() == b"row" => {
                 parse_row_height(&e, &mut row_heights)?;
             }

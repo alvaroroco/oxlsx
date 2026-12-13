@@ -1662,26 +1662,26 @@ fn write_sheet_xml(
 
     write_start(&mut xml, "sheetData", &[])?;
 
-    let mut ordered_cells = ws
-        .cells()
-        .iter()
-        .map(|(reference, cell)| {
-            let (row, col) = cell_sort_key(reference);
-            (row, col, reference.as_str(), cell)
-        })
-        .collect::<Vec<_>>();
-    ordered_cells.sort_by_key(|(row, col, _, _)| (*row, *col));
-
     let mut row_cells = HashMap::new();
-    for (row, col, reference, cell) in ordered_cells {
-        if matches!(cell.value(), Value::Empty) {
+    for (reference, cell) in ws.cells() {
+        // A newly applied fill or font can style a blank whose original style was 0.
+        let mut style_id = cell.style_id().as_usize() as u32;
+        if !style_ids.is_empty()
+            && let Some(&id) = style_ids.get(&(sheet_idx, reference.clone()))
+        {
+            style_id = id;
+        }
+        if style_id == 0 && matches!(cell.value(), Value::Empty) {
             continue;
         }
 
-        row_cells
-            .entry(row)
-            .or_insert_with(Vec::new)
-            .push((col, reference, cell));
+        let (row, col) = cell_sort_key(reference);
+        row_cells.entry(row).or_insert_with(Vec::new).push((
+            col,
+            reference.as_str(),
+            style_id,
+            cell.value(),
+        ));
     }
 
     let mut rows_to_write = row_cells.keys().copied().collect::<Vec<_>>();
@@ -1711,13 +1711,9 @@ fn write_sheet_xml(
         }
 
         if let Some(cells) = row_cells.get_mut(&row) {
-            cells.sort_by_key(|(col, _, _)| *col);
-            for (_, reference, cell) in cells {
-                let style_id = style_ids
-                    .get(&(sheet_idx, (*reference).to_string()))
-                    .copied()
-                    .unwrap_or(cell.style_id().as_usize() as u32);
-                write_cell(&mut xml, reference, style_id, cell.value(), shared_strings)?;
+            cells.sort_by_key(|(col, ..)| *col);
+            for &(_, reference, style_id, value) in cells.iter() {
+                write_cell(&mut xml, reference, style_id, value, shared_strings)?;
             }
         }
 
@@ -2071,7 +2067,7 @@ fn write_cell(
             write_end(xml, "f")?;
             write_end(xml, "c")?;
         }
-        Value::Empty => {}
+        Value::Empty => write_empty(xml, "c", &base)?,
     }
 
     Ok(())
@@ -2577,7 +2573,7 @@ mod tests {
     }
 
     #[test]
-    fn write_xlsx_sorts_cells_and_skips_empty_values() {
+    fn write_xlsx_sorts_cells_and_skips_only_unstyled_blanks() {
         let path = temp_path("oxlsx_writer_sheet_order");
         let mut wb = Workbook::new();
         let ws = wb.active_mut().unwrap();
@@ -2588,6 +2584,7 @@ mod tests {
                 ..Default::default()
             },
         );
+        ws.set_cell("D3", crate::Value::Empty);
         ws.set_cell("B2", 2.0_f64);
         ws.set_cell("A1", 1.0_f64);
 
@@ -2603,8 +2600,9 @@ mod tests {
 
         let a1 = sheet_xml.find("r=\"A1\"").unwrap();
         let b2 = sheet_xml.find("r=\"B2\"").unwrap();
-        assert!(a1 < b2);
-        assert!(!sheet_xml.contains("r=\"C3\""));
+        let c3 = sheet_xml.find(r#"<c r="C3" s="1"/>"#).unwrap();
+        assert!(a1 < b2 && b2 < c3);
+        assert!(!sheet_xml.contains("r=\"D3\""));
 
         fs::remove_file(path).ok();
     }

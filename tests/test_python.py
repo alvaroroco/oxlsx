@@ -1331,6 +1331,67 @@ def test_pattern_fill_round_trip():
         os.unlink(path)
 
 
+@pytest.mark.parametrize("origin", ["oxlsx", "openpyxl"])
+def test_styled_blank_round_trip(tmp_path, origin):
+    color = "FFFF0000"
+    if origin == "openpyxl":
+        source = tmp_path / "source.xlsx"
+        seed = openpyxl.Workbook()
+        seed.active["B2"].fill = openpyxl.styles.PatternFill(fill_type="solid", fgColor=color)
+        seed.save(source)
+        wb = oxlsx.load_workbook(str(source))
+        wb.active["A1"] = "Edited"
+    else:
+        wb = oxlsx.Workbook()
+        wb.active.set_cell_fill("B2", oxlsx.PatternFill(fill_type="solid", fgColor=color))
+
+    path = tmp_path / "saved.xlsx"
+    wb.save(str(path))
+    blank = oxlsx.load_workbook(str(path)).active["B2"]
+    assert blank.value is None
+    assert blank.fill is not None
+    assert blank.fill.fg_color.rgb == color
+
+    sheet = openpyxl.load_workbook(path).active
+    assert sheet["B2"].value is None
+    assert sheet["B2"].fill.fill_type == "solid"
+    assert sheet["B2"].fill.fgColor.rgb == color
+    if origin == "openpyxl":
+        assert sheet["A1"].value == "Edited"
+
+
+def test_self_closing_styled_blank_survives_edit(tmp_path):
+    from xml.etree import ElementTree
+
+    # Style 1 in test.xlsx is bold with a solid indexed-red fill.
+    member = "xl/worksheets/sheet1.xml"
+    xml = (
+        b'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        b'<sheetData><row r="2"><c r="B2" s="1"/><c r="C2"/>'
+        b'<c r="D2" s="1"><v>37</v></c><c r="E2" s="0"/>'
+        b'</row></sheetData></worksheet>'
+    )
+    source = tmp_path / "source.xlsx"
+    with zipfile.ZipFile("samples/test.xlsx") as src, zipfile.ZipFile(source, "w") as dst:
+        for name in src.namelist():
+            dst.writestr(name, xml if name == member else src.read(name))
+
+    wb = oxlsx.load_workbook(str(source))
+    wb.active["A1"] = "Edited"
+    path = tmp_path / "edited.xlsx"
+    wb.save(str(path))
+
+    sheet = openpyxl.load_workbook(path).active
+    assert sheet["A1"].value == "Edited"
+    assert sheet["B2"].value is None
+    assert sheet["B2"].font.bold and sheet["B2"].fill.fgColor.indexed == 2
+    assert sheet["D2"].value == 37 and sheet["D2"].font.bold
+    with zipfile.ZipFile(path) as output:
+        cells = ElementTree.fromstring(output.read(member)).findall(".//{*}c")
+    assert [cell.get("r") for cell in cells] == ["A1", "B2", "D2"]
+    assert len(cells[1]) == 0 and cells[1].get("t") in (None, "n")
+
+
 # ---------------------------------------------------------------------------
 # Phase 10 (real) — bulk-write parity: append (list/dict), insert/delete rows,
 # move_range. Each test runs the SAME op sequence against openpyxl and oxlsx
