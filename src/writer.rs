@@ -1548,6 +1548,10 @@ fn write_cf_rule(
     write_end(xml, "cfRule")
 }
 
+fn needs_xml_space_preserve(value: &str) -> bool {
+    value.starts_with(char::is_whitespace) || value.ends_with(char::is_whitespace)
+}
+
 fn write_shared_strings_xml(
     zip: &mut ZipWriter<File>,
     options: SimpleFileOptions,
@@ -1570,7 +1574,12 @@ fn write_shared_strings_xml(
 
     for value in shared_strings.keys() {
         write_start(&mut xml, "si", &[])?;
-        write_start(&mut xml, "t", &[])?;
+        let attrs: &[(&str, &str)] = if needs_xml_space_preserve(value) {
+            &[("xml:space", "preserve")]
+        } else {
+            &[]
+        };
+        write_start(&mut xml, "t", attrs)?;
         xml.write_event(Event::Text(BytesText::new(value)))?;
         write_end(&mut xml, "t")?;
         write_end(&mut xml, "si")?;
