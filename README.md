@@ -2,7 +2,7 @@
 
 A high-performance Rust library for reading and writing `.xlsx` files with full formatting support — designed as an **openpyxl equivalent in Rust**, with Python bindings (PyO3).
 
-> **5–10x faster than openpyxl** on write operations. Streaming reads via `open_readonly()`.
+> **~7.3–14.1x faster than openpyxl** on 10k-row streaming reads and metadata (`open_readonly()`), and **~3.3–3.5x faster** on multi-thousand-row writes with atomic `fsync` saves.
 
 ## Status
 
@@ -329,31 +329,55 @@ fn main() -> Result<(), oxlsx::OxlsxError> {
 
 ## Benchmarks
 
-Measured against openpyxl 3.1.2 on a 10k-row file (5 columns, mixed types). Absolute numbers are machine-dependent; the ratios are what matter. Reproduce with `cargo bench` + `python3 benches/openpyxl_comparison.py`.
+Paired comparisons run on the same Linux x86_64 machine using **identical inputs**
+and equivalent operations verified before timing. Absolute timings are
+machine-dependent; focus on the paired ratios and scaling behavior.
+
+### Environment & Methodology
+
+- **Tools:** `rustc 1.93.1` / `cargo 1.93.1` (`criterion 0.5`), `Python 3.12.16` (CPython), `openpyxl 3.1.5`
+- **Read fixture:** `samples/bench_10k.xlsx` — 1 sheet, `10,001` rows × `5` columns = `50,005` cells (`xl/worksheets/sheet1.xml`: `2.43 MiB` uncompressed, `296.6 KiB` compressed, inline strings + numbers). Both harnesses assert sheet count, row count, column count, and cell count before timing.
+- **Timing:** Rust uses Criterion release-mode median estimates (`cargo bench -- --output-format bencher`); Python uses 1 warmup run + 7 timed `time.perf_counter()` runs (median reported).
+
+### Read (`samples/bench_10k.xlsx` — 10,001 rows × 5 cols = 50,005 cells)
+
+| Operation | openpyxl (Python) | oxlsx (Rust) | Speedup |
+|-----------|:-----------------:|:------------:|:-------:|
+| Read-only metadata only (`read_only=True` / `open_readonly()`) | 2.60 ms | 0.185 ms | **~14.1x** |
+| Eager load (`load_workbook()` / `Workbook::open()`) | 495.89 ms | 67.02 ms | **~7.4x** |
+| Read-only open + iterate all 50,005 cells (`iter_rows` / `try_rows`) | 364.76 ms | 50.24 ms | **~7.3x** |
+| Eager open + iterate all 50,005 cells (`iter_rows` / `ws.rows()`) | 529.18 ms | 164.16 ms | **~3.2x** |
+
+> For metadata inspection or full sequential scans, use `open_readonly()` (~14.1x faster for metadata and ~7.3x faster for full iteration on `samples/bench_10k.xlsx`). Eager `Workbook::open()` parses the whole sheet upfront for random `ws.cell("A1")` access (~7.4x faster than `openpyxl.load_workbook()`).
+
+### Peak Memory on Large Reads
+
+- **`samples/bench_10k.xlsx` (2.43 MiB XML, 50,005 cells) — Python `openpyxl` (`tracemalloc`):**
+  - `read_only=True` full iteration: `1,201.3 KiB` peak
+  - Eager `load_workbook()` full iteration: `20,122.5 KiB` peak
+- **Generated large sheets (4 columns, bounded 65-string SST) — Rust `oxlsx::Workbook::open_readonly()` (counting global allocator):**
+  - `8.1 MiB` uncompressed XML (`71.9 KiB` ZIP, 513 rows): `open_retained = 3.1 KiB`, `stream_peak = 149.0 KiB`
+  - `68.6 MiB` uncompressed XML (`541.9 KiB` ZIP, 4,353 rows): `open_retained = 3.1 KiB`, `stream_peak = 149.0 KiB`
 
 ### Write
 
-| Operation | openpyxl | oxlsx | Speedup |
-|-----------|:--------:|:-----:|:-------:|
-| Single cell | 1.90ms | 0.18ms | **~10.8x** |
-| 1k rows × 5 cols | 23.2ms | 3.68ms | **~6.3x** |
-| 10k rows × 5 cols (50k cells) | 222.4ms | 54.1ms | **~4.1x** |
-| 3 sheets × 1k rows | 35.9ms | 6.80ms | **~5.3x** |
+`oxlsx` saves atomically via a sibling temporary file plus `sync_all()` on the
+file and parent directory; `openpyxl` writes directly without `fsync`.
 
-### Read (10k rows, 5 cols)
+| Operation | openpyxl (Python) | oxlsx (Rust) | Speedup |
+|-----------|:-----------------:|:------------:|:-------:|
+| Single cell (1 cell) | 3.36 ms | 6.09 ms | ~0.55x (atomic `fsync` dominates) |
+| 1k rows × 5 cols (5k cells) | 43.29 ms | 12.72 ms | **~3.4x** |
+| 10k rows × 5 cols (50k cells) | 447.48 ms | 137.58 ms | **~3.3x** |
+| 3 sheets × 1k rows × 2 cols (6k cells) | 69.90 ms | 19.97 ms | **~3.5x** |
 
-| Operation | openpyxl | oxlsx | Speedup |
-|-----------|:--------:|:-----:|:-------:|
-| Metadata only (`read_only` / `open_readonly()`) | 1.47ms | 0.072ms | **~20x** |
-| Open + iterate all cells | 151ms (`read_only`) / 216ms (full) | 33.4ms | **~4.5–6.5x** |
-| Eager `open()` metadata, 10k | 1.47ms | 28ms | tradeoff: eager loads the whole sheet for random access — use `open_readonly()` for streaming metadata |
+### Reproduce Benchmarks
 
-> For metadata or large-file streaming, use `open_readonly()` (lazy, ~20x faster than openpyxl). Eager `open()` loads the full sheet to enable random `ws.cell("A1")` access.
-
-Run benchmarks yourself:
 ```bash
-cargo bench                          # Rust (criterion)
-python3 benches/openpyxl_comparison.py  # Python baseline
+cargo bench --bench read_benchmarks -- --output-format bencher
+cargo bench --bench write_benchmarks -- --output-format bencher
+python3 benches/openpyxl_comparison.py
+cargo test --test readonly_memory -- --nocapture
 ```
 
 ## Data Model
