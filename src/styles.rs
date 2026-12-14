@@ -408,6 +408,16 @@ impl StyleSheet {
             .map(|xf| xf.num_fmt_id)
     }
 
+    /// Resolve the Excel number format string for `style_id`, checking custom
+    /// `<numFmts>` first and falling back to standard OOXML built-in format codes.
+    pub fn number_format(&self, style_id: StyleId) -> Option<&str> {
+        let id = self.num_fmt_id(style_id)?;
+        if let Some(custom) = self.num_fmts.get(&id) {
+            return Some(custom.as_str());
+        }
+        builtin_num_fmt_code(id)
+    }
+
     pub fn is_date_format(&self, style_id: StyleId) -> bool {
         matches!(
             self.temporal_kind(style_id),
@@ -448,6 +458,40 @@ impl StyleSheet {
             self.dxfs.push(dxf);
             self.dxfs.len() - 1
         }
+    }
+}
+
+fn builtin_num_fmt_code(id: u32) -> Option<&'static str> {
+    match id {
+        0 => Some("General"),
+        1 => Some("0"),
+        2 => Some("0.00"),
+        3 => Some("#,##0"),
+        4 => Some("#,##0.00"),
+        9 => Some("0%"),
+        10 => Some("0.00%"),
+        11 => Some("0.00E+00"),
+        12 => Some("# ?/?"),
+        13 => Some("# ??/??"),
+        14 => Some("mm-dd-yy"),
+        15 => Some("d-mmm-yy"),
+        16 => Some("d-mmm"),
+        17 => Some("mmm-yy"),
+        18 => Some("h:mm AM/PM"),
+        19 => Some("h:mm:ss AM/PM"),
+        20 => Some("h:mm"),
+        21 => Some("h:mm:ss"),
+        22 => Some("m/d/yy h:mm"),
+        37 => Some("#,##0 ;(#,##0)"),
+        38 => Some("#,##0 ;[Red](#,##0)"),
+        39 => Some("#,##0.00;(#,##0.00)"),
+        40 => Some("#,##0.00;[Red](#,##0.00)"),
+        45 => Some("mm:ss"),
+        46 => Some("[h]:mm:ss"),
+        47 => Some("mmss.0"),
+        48 => Some("##0.0E+0"),
+        49 => Some("@"),
+        _ => None,
     }
 }
 

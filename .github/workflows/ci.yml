@@ -119,7 +119,7 @@ jobs:
           python -m venv .venv-test
           .venv-test/bin/python -m pip install --upgrade pip
           .venv-test/bin/python -m pip install --no-deps dist/oxlsx-*.whl
-          .venv-test/bin/python -m pip install pytest openpyxl pandas
+          .venv-test/bin/python -m pip install pytest openpyxl pandas jinja2
 
       - name: Verify import resolves to candidate wheel
         run: |
@@ -148,4 +148,4 @@ jobs:
           PY
 
       - name: Run Python integration and openpyxl parity tests
-        run: .venv-test/bin/python -m pytest -v -rs tests/test_python.py tests/test_openpyxl_parity.py
+        run: .venv-test/bin/python -m pytest -v -rs tests/test_python.py tests/test_openpyxl_parity.py tests/test_pandas_styler.py

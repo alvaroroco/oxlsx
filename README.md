@@ -24,7 +24,7 @@ A high-performance Rust library for reading and writing `.xlsx` files with full 
 | 12 | Hyperlinks + plain-text comments | ✅ Done |
 | 13 | Freeze panes, print settings, named ranges, tables (lossless RMW) | ✅ Done |
 | 14 | Distribution — abi3 wheels, PyPI + crates.io, release CI | ✅ Done |
-| 15 | Pandas engine / tabular adapter | 🔲 Planned |
+| 15 | Pandas `ExcelWriter` & `Styler` adapter (`oxlsx.register_pandas_writer()`) | ✅ Done |
 
 **openpyxl-migration additions (v0.1.1):** conditional formatting (`FormulaRule` / `CellIsRule`), sheet `auto_filter`, `PatternFill`, `get_column_letter` / `column_index_from_string`, and `dataframe_to_rows`.
 
@@ -41,7 +41,7 @@ A high-performance Rust library for reading and writing `.xlsx` files with full 
 - Include the new `Font.strike` field in complete struct literals, or use `..Default::default()`.
 - Handle `Value::DateTime`, `Value::Time`, and `Value::Duration` in exhaustive matches.
 
-The pandas engine remains planned; pandas `Styler` support is not included.
+The pandas `ExcelWriter` (`engine="oxlsx"`) and `Styler` adapter are available via explicit registration (`oxlsx.register_pandas_writer()`), keeping `pandas` optional.
 
 ## Install
 
@@ -104,9 +104,9 @@ python3.12 -m venv .venv-build
 
 python3.12 -m venv .venv-test
 .venv-test/bin/python -m pip install --no-deps dist/oxlsx-*.whl
-.venv-test/bin/python -m pip install pytest openpyxl pandas
+.venv-test/bin/python -m pip install pytest openpyxl pandas jinja2
 .venv-test/bin/python -c 'import pathlib, sys, oxlsx; assert pathlib.Path(sys.prefix).resolve() in pathlib.Path(oxlsx.__file__).resolve().parents'
-.venv-test/bin/python -m pytest -v -rs tests/test_python.py tests/test_openpyxl_parity.py
+.venv-test/bin/python -m pytest -v -rs tests/test_python.py tests/test_openpyxl_parity.py tests/test_pandas_styler.py
 ```
 
 `tests/test_openpyxl_parity.py` edits one unrelated cell in openpyxl-authored
@@ -309,6 +309,35 @@ fn main() -> Result<(), oxlsx::OxlsxError> {
     Ok(())
 }
 ```
+
+### Pandas `ExcelWriter` & `Styler` (Python)
+
+`pandas` is optional: `import oxlsx` never imports or monkeypatches `pandas`.
+Opt in explicitly once before writing DataFrames or Stylers:
+
+```python
+import pandas as pd
+import oxlsx
+
+oxlsx.register_pandas_writer()
+
+df = pd.DataFrame({"price": [12.5, 99.95], "label": ["low", "high"]})
+df.to_excel("report.xlsx", engine="oxlsx", index=False)
+
+styled = df.style.map(
+    lambda v: "font-weight: bold; color: #FF0000; background-color: #FFFF00; number-format: 0.00"
+    if isinstance(v, (int, float)) and v > 50
+    else ""
+)
+styled.to_excel("styled.xlsx", engine="oxlsx", index=False)
+```
+
+Supported `Styler` CSS/style subset:
+- **Font:** `font-family`, `font-size`, `font-weight`, `font-style`, `text-decoration: line-through`, `color`.
+- **Fill:** `background-color` (solid pattern fill).
+- **Number format:** `number-format`.
+
+Unsupported CSS/style categories (`border`, `alignment`, `protection`, or unmodeled font sub-properties like `underline`) raise `NotImplementedError` by default so styles are never silently dropped. Pass `engine_kwargs={"strict_styles": False}` to ignore unsupported categories while applying supported properties.
 
 ## API (openpyxl parity)
 

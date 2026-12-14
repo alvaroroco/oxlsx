@@ -105,6 +105,7 @@ pub struct Cell {
     styles: Arc<StyleSheet>,
     pub(crate) write_font: Option<Font>,
     pub(crate) write_fill: Option<Fill>,
+    pub(crate) write_number_format: Option<String>,
     pub(crate) comment: Option<Comment>,
     pub(crate) write_hyperlink: Option<Hyperlink>,
 }
@@ -128,6 +129,14 @@ impl Cell {
 
     pub fn fill(&self) -> Option<&Fill> {
         self.styles.fill(self.style_id)
+    }
+
+    /// openpyxl parity: `cell.number_format` — the explicit or style-resolved
+    /// Excel number format string, if any.
+    pub fn number_format(&self) -> Option<&str> {
+        self.write_number_format
+            .as_deref()
+            .or_else(|| self.styles.number_format(self.style_id))
     }
 
     pub fn text(&self) -> Option<&str> {
@@ -181,6 +190,7 @@ impl Cell {
             styles,
             write_font: None,
             write_fill: None,
+            write_number_format: None,
             comment: None,
             write_hyperlink: None,
         }
@@ -247,6 +257,10 @@ impl Worksheet {
 
     pub fn title(&self) -> &str {
         &self.name
+    }
+
+    pub fn set_title(&mut self, title: impl Into<String>) {
+        self.name = title.into();
     }
 
     /// Sheet-local named ranges (`<definedName>` carrying this sheet's `localSheetId`).
@@ -385,6 +399,11 @@ impl Worksheet {
     pub fn set_cell_fill(&mut self, reference: &str, fill: Fill) {
         let cell = self.ensure_cell_mut(reference);
         cell.write_fill = Some(fill);
+    }
+
+    pub fn set_cell_number_format(&mut self, reference: &str, format: impl Into<String>) {
+        let cell = self.ensure_cell_mut(reference);
+        cell.write_number_format = Some(format.into());
     }
 
     pub fn set_cell_comment(&mut self, reference: &str, comment: Comment) {
@@ -1090,6 +1109,7 @@ impl Worksheet {
                 styles: Arc::new(StyleSheet::default()),
                 write_font: None,
                 write_fill: None,
+                write_number_format: None,
                 comment: None,
                 write_hyperlink: None,
             })
@@ -1210,6 +1230,7 @@ pub struct Workbook {
     pub(crate) active_index: usize,
     pub(crate) source_path: Option<PathBuf>,
     pub(crate) original_styles: Option<Arc<StyleSheet>>,
+    pub(crate) original_sheet_count: usize,
     pub(crate) original_sheet_rels: Vec<Vec<SheetRelEntry>>,
     pub(crate) extra_defined_names: Vec<String>,
     pub(crate) keep_vba: bool,
@@ -1228,6 +1249,7 @@ impl Workbook {
             active_index: 0,
             source_path: None,
             original_styles: None,
+            original_sheet_count: 1,
             original_sheet_rels: vec![Vec::new()],
             extra_defined_names: Vec::new(),
             keep_vba: false,
@@ -1463,11 +1485,13 @@ impl Workbook {
             }
         }
 
+        let original_sheet_count = sheets.len();
         Ok(Self {
             sheets,
             active_index,
             source_path: Some(source_path),
             original_styles: Some(styles),
+            original_sheet_count,
             original_sheet_rels,
             extra_defined_names,
             keep_vba: options.keep_vba,
@@ -1538,11 +1562,34 @@ impl Workbook {
     }
 
     pub fn create_sheet(&mut self, name: &str) -> &mut Worksheet {
-        self.sheets.push(Worksheet::new(name));
-        self.original_sheet_rels.push(Vec::new());
-        self.sheets
-            .last_mut()
-            .expect("create_sheet always pushes one worksheet")
+        self.create_sheet_at(name, None)
+    }
+
+    pub fn create_sheet_at(&mut self, name: &str, index: Option<usize>) -> &mut Worksheet {
+        let insert_at = index.unwrap_or(self.sheets.len()).min(self.sheets.len());
+        self.sheets.insert(insert_at, Worksheet::new(name));
+        self.original_sheet_rels.insert(insert_at, Vec::new());
+        if insert_at <= self.active_index && self.sheets.len() > 1 {
+            self.active_index = (self.active_index + 1).min(self.sheets.len() - 1);
+        }
+        &mut self.sheets[insert_at]
+    }
+
+    pub fn remove_sheet(&mut self, name: &str) -> Option<Worksheet> {
+        let idx = self.sheets.iter().position(|sheet| sheet.title() == name)?;
+        let removed = self.sheets.remove(idx);
+        if idx < self.original_sheet_rels.len() {
+            self.original_sheet_rels.remove(idx);
+        }
+        if self.sheets.is_empty() {
+            self.active_index = 0;
+        } else if idx < self.active_index || self.active_index >= self.sheets.len() {
+            self.active_index = self
+                .active_index
+                .saturating_sub(1)
+                .min(self.sheets.len() - 1);
+        }
+        Some(removed)
     }
 
     pub(crate) fn ensure_sheet(&mut self, name: &str) -> &mut Worksheet {
@@ -2635,6 +2682,7 @@ mod tests {
             styles: styles.clone(),
             write_font: None,
             write_fill: None,
+            write_number_format: None,
             comment: None,
             write_hyperlink: None,
         };
@@ -2647,6 +2695,7 @@ mod tests {
             styles: styles.clone(),
             write_font: None,
             write_fill: None,
+            write_number_format: None,
             comment: None,
             write_hyperlink: None,
         };
@@ -2659,6 +2708,7 @@ mod tests {
             styles: styles.clone(),
             write_font: None,
             write_fill: None,
+            write_number_format: None,
             comment: None,
             write_hyperlink: None,
         };
@@ -2671,6 +2721,7 @@ mod tests {
             styles,
             write_font: None,
             write_fill: None,
+            write_number_format: None,
             comment: None,
             write_hyperlink: None,
         };
@@ -2774,6 +2825,7 @@ mod tests {
             active_index: 1,
             source_path: None,
             original_styles: None,
+            original_sheet_count: 2,
             original_sheet_rels: vec![Vec::new(), Vec::new()],
             extra_defined_names: Vec::new(),
             defined_names: crate::DefinedNames::default(),
