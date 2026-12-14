@@ -15,7 +15,7 @@ Use when auditing or migrating existing Python openpyxl workflows to oxlsx. Keep
 
 ## Hard Rules
 
-- Identify both installed versions; the bundled mapping targets oxlsx 0.2.0. Never assume drop-in compatibility or perform a blind import replacement.
+- Identify both installed versions; the bundled mapping targets oxlsx 0.3.0. Never assume drop-in compatibility or perform a blind import replacement.
 - Preserve required workbook behavior, not merely cell values. Never remove unsupported options or formatting to make the migrated code run.
 - Retain openpyxl where required features lack a verified equivalent. Ask only when a real tradeoff requires the user's decision.
 - Keep originals and dependencies until parity is established; write trial outputs to separate paths. Do not run user scripts against production destinations for comparison.

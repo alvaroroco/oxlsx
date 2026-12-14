@@ -2,7 +2,7 @@
 
 ## Version and evidence
 
-These examples target the repository's 0.2.0 API, not every future release. Check the installed package, its type stubs/Rust docs, and representative files before migrating production workflows. Do not generalize README benchmark ratios into guarantees for a user's workload.
+These examples target the repository's 0.3.0 API, not every future release. Check the installed package, its type stubs/Rust docs, and representative files before migrating production workflows. Do not generalize README benchmark ratios into guarantees for a user's workload.
 
 ## Preserve workbook intent
 
@@ -22,16 +22,16 @@ These examples target the repository's 0.2.0 API, not every future release. Chec
 ## Workload and failure handling
 
 - Use bounded rectangular iteration; sparse sheets with distant cells can create large materialized ranges. Python row iteration and `dataframe_to_rows` allocate lists.
-- For sequential Rust imports, use `try_rows()` when available and propagate each error. On 0.2.0, use eager reads when explicit parsing failures matter; see [Rust guide](rust.md).
-- Do not suppress load/save exceptions or report success before checking the output. Atomic saves in 0.2.0 do not replace backups, and symbolic-link destinations are rejected.
-- Importing oxlsx does not require pandas. `dataframe_to_rows` is a value adapter, not `ExcelWriter` integration; pandas Styler and MultiIndex export are not supported here.
+- For sequential Rust imports, use `try_rows()` and propagate each error (or check `rows.error()` after exhausting `rows()`); see [Rust guide](rust.md).
+- Do not suppress load/save exceptions or report success before checking the output. Atomic saves do not replace backups, and symbolic-link destinations are rejected.
+- Importing oxlsx does not require pandas. Opt in explicitly with `oxlsx.register_pandas_writer()` for `DataFrame.to_excel(..., engine="oxlsx")` and `Styler.to_excel(..., engine="oxlsx")`; unsupported `Styler` CSS categories (`border`, `alignment`, `protection`, `underline`) raise `NotImplementedError` by default.
 
 ## Maintainer sources
 
 Use these authoritative sources to refresh this skill when the target version changes:
 
 - [oxlsx repository and README](https://github.com/alvaroroco/oxlsx)
-- [Python stubs](https://github.com/alvaroroco/oxlsx/blob/v0.2.0/oxlsx.pyi)
-- [Rust API documentation](https://docs.rs/oxlsx/0.2.0/oxlsx/)
+- [Python stubs](https://github.com/alvaroroco/oxlsx/blob/v0.3.0/python/oxlsx/__init__.pyi)
+- [Rust API documentation](https://docs.rs/oxlsx/0.3.0/oxlsx/)
 - [openpyxl API](https://openpyxl.readthedocs.io/en/stable/api/openpyxl.html) for comparison only; an openpyxl method existing does not establish oxlsx support.
 - [skills CLI](https://github.com/vercel-labs/skills) for package discovery and installation conventions.

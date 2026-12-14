@@ -1,6 +1,6 @@
 # Python consumer guide
 
-Target: oxlsx 0.2.0. Check `importlib.metadata.version("oxlsx")` in the interpreter running the application. If installation is needed, use `python -m pip install 'oxlsx==0.2.0'` in the application's virtual environment; preserve existing dependency constraints.
+Target: oxlsx 0.3.0. Check `importlib.metadata.version("oxlsx")` in the interpreter running the application. If installation is needed, use `python -m pip install 'oxlsx==0.3.0'` in the application's virtual environment; preserve existing dependency constraints.
 
 ## Create, style, save, and reopen
 
@@ -56,13 +56,12 @@ print(cell.value)
 
 | Task | oxlsx Python |
 |---|---|
-| Read / create | `oxlsx.load_workbook(path)` / `oxlsx.Workbook()` |
-| Select sheet | `wb[title]`, `wb.worksheets`, `wb.active` |
+| Read / create | `oxlsx.load_workbook(path, keep_vba=False, data_only=False)` / `oxlsx.Workbook()` |
+| Select / manage sheets | `wb[title]`, `wb.worksheets`, `wb.active`, `wb.create_sheet(title, index)`, `del wb[title]`, `ws.title = ...` |
 | Write value | `ws["A1"] = value`, not `cell.value = value` |
-| Read style | `cell.font`, `cell.fill`; check optional values |
-| Write fill | `ws.set_cell_fill(coord, oxlsx.PatternFill(...))` |
-| Create sheets / set fonts | Not exposed in this Python API; do not copy Rust examples |
-| Read-only / cached formula / VBA flags | Not accepted by `load_workbook(path)` |
+| Read style | `cell.font`, `cell.fill`, `cell.number_format`; check optional values |
+| Write style | `ws.set_cell_fill(coord, oxlsx.PatternFill(...))`, `ws.set_cell_font(coord, oxlsx.Font(...))`, `ws.set_cell_number_format(coord, fmt)` |
+| Read-only streaming flag | Not exposed in Python (`read_only` is Rust `Workbook::open_readonly` / `open_readonly_with_options`) |
 
 Use eight-digit ARGB colors, such as `FFFFCC00` (opaque yellow). Do not assume every openpyxl style class or setter exists.
 
@@ -75,4 +74,4 @@ for row in oxlsx.dataframe_to_rows(df, index=False, header=True):
     ws.append(row)
 ```
 
-The helper returns a materialized list; MultiIndex columns/index are unsupported. It exports row values, not pandas Styler formatting. Do not use `df.to_excel(engine="oxlsx")`: an oxlsx pandas writer engine is not implemented in this version. See [best practices](best-practices.md) for unsupported workflows.
+The helper returns a materialized list; MultiIndex columns/index are unsupported. For full `DataFrame.to_excel` and `Styler.to_excel` workflows, call `oxlsx.register_pandas_writer()` explicitly and pass `engine="oxlsx"`. See [best practices](best-practices.md) for the supported `Styler` CSS subset and unsupported workflows.
