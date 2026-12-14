@@ -1028,6 +1028,158 @@ fn writer_emits_xml_space_preserve_only_when_required_and_round_trips() {
 }
 
 #[test]
+fn eager_and_readonly_characterize_formulas_styled_blanks_and_whitespace() {
+    let sst_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="4" uniqueCount="4">
+  <si><t xml:space="preserve"> 001</t></si>
+  <si><t xml:space="preserve">001 </t></si>
+  <si><t xml:space="preserve"> 001 </t></si>
+  <si><t xml:space="preserve">   </t></si>
+</sst>
+"#;
+    // Style 1 in samples/test.xlsx is bold + solid indexed-red fill;
+    // Style 2 is indexed-blue font + indexed-yellow fill.
+    let sheet_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <dimension ref="A1:H3"/>
+  <sheetData>
+    <row r="1">
+      <c r="A1" s="1"><f>1+1</f></c>
+      <c r="B1" s="2"><f>SUM(G3:G3)</f><v>99</v></c>
+      <c r="C1"><f>IF(A1&lt;2,&quot;A&amp;B&quot;,&quot;C&quot;)</f></c>
+    </row>
+    <row r="2">
+      <c r="A2" s="1"/>
+      <c r="B2" s="2"></c>
+      <c r="C2"/>
+      <c r="D2" s="0"/>
+    </row>
+    <row r="3">
+      <c r="A3" t="s"><v> 0 </v></c>
+      <c r="B3" t="s"><v>1</v></c>
+      <c r="C3" t="s"><v>2</v></c>
+      <c r="D3" t="s"><v>3</v></c>
+      <c r="E3" t="inlineStr">
+        <is>
+          <t xml:space="preserve"> 001 </t>
+        </is>
+      </c>
+      <c r="F3" t="inlineStr">
+        <is>
+          <r><t xml:space="preserve">foo </t></r>
+          <r><t>bar</t></r>
+        </is>
+      </c>
+      <c r="G3" s="1"><v>
+        42.5
+      </v></c>
+      <c r="H3" s="2" t="b"><v> 1 </v></c>
+    </row>
+  </sheetData>
+</worksheet>
+"#;
+    let dir = sheet_and_sst_fixture(sheet_xml, Some(sst_xml));
+    let path = dir.path().join("input.xlsx");
+
+    let eager = Workbook::open(&path).unwrap();
+    let eager_ws = eager.active().unwrap();
+
+    // Unstyled self-closing blanks stay absent in eager storage.
+    assert!(eager_ws.cell("C2").is_none());
+    assert!(eager_ws.cell("D2").is_none());
+
+    let readonly = Workbook::open_readonly(&path).unwrap();
+    let ro_rows: Vec<_> = readonly
+        .active()
+        .unwrap()
+        .try_rows()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(ro_rows.len(), 3);
+
+    // Compare values, coordinates, style_ids, fonts, and fills across both modes.
+    for row in &ro_rows {
+        assert_eq!(row.len(), 8);
+        for ro_cell in row {
+            let coord = ro_cell.reference();
+            match eager_ws.cell(coord) {
+                Some(eager_cell) => {
+                    assert_eq!(ro_cell.reference(), eager_cell.reference());
+                    assert_eq!(ro_cell.value(), eager_cell.value(), "coord {coord}");
+                    assert_eq!(ro_cell.style_id(), eager_cell.style_id(), "coord {coord}");
+                    assert_eq!(ro_cell.font(), eager_cell.font(), "coord {coord}");
+                    assert_eq!(ro_cell.fill(), eager_cell.fill(), "coord {coord}");
+                }
+                None => {
+                    assert_eq!(ro_cell.value(), &Value::Empty, "coord {coord}");
+                    assert_eq!(ro_cell.style_id(), StyleId::default(), "coord {coord}");
+                }
+            }
+        }
+    }
+
+    // Explicit spot checks for #64 (formulas), #65 (styled blanks), #66 (whitespace + numbers).
+    assert_eq!(ro_rows[0][0].value(), &Value::Formula("1+1".into()));
+    assert_eq!(ro_rows[0][0].style_id(), StyleId(1));
+    assert_eq!(ro_rows[0][1].value(), &Value::Formula("SUM(G3:G3)".into()));
+    assert_eq!(ro_rows[0][1].style_id(), StyleId(2));
+    assert_eq!(
+        ro_rows[0][2].value(),
+        &Value::Formula(r#"IF(A1<2,"A&B","C")"#.into())
+    );
+
+    assert_eq!(ro_rows[1][0].value(), &Value::Empty);
+    assert_eq!(ro_rows[1][0].style_id(), StyleId(1));
+    assert!(ro_rows[1][0].font().unwrap().bold);
+    assert_eq!(
+        ro_rows[1][0].fill().unwrap().fg_color,
+        Some(Color::Indexed(2))
+    );
+    assert_eq!(ro_rows[1][1].value(), &Value::Empty);
+    assert_eq!(ro_rows[1][1].style_id(), StyleId(2));
+
+    assert_eq!(ro_rows[2][0].text(), Some(" 001"));
+    assert_eq!(ro_rows[2][1].text(), Some("001 "));
+    assert_eq!(ro_rows[2][2].text(), Some(" 001 "));
+    assert_eq!(ro_rows[2][3].text(), Some("   "));
+    assert_eq!(ro_rows[2][4].text(), Some(" 001 "));
+    assert_eq!(ro_rows[2][5].text(), Some("foo bar"));
+    assert_eq!(ro_rows[2][6].value(), &Value::Number(42.5));
+    assert_eq!(ro_rows[2][6].style_id(), StyleId(1));
+    assert_eq!(ro_rows[2][7].value(), &Value::Bool(true));
+    assert_eq!(ro_rows[2][7].style_id(), StyleId(2));
+}
+
+#[test]
+fn eager_and_readonly_both_reject_malformed_cell_events() {
+    for bad_cell in [
+        r#"<c r="A1"><v>&broken;</v></c>"#,
+        r#"<c r="A1"><f>&broken;</f></c>"#,
+        r#"<c r="A1" t="inlineStr"><is><t>&broken;</t></is></c>"#,
+        r#"<c r="&broken;"/>"#,
+    ] {
+        let xml = format!(
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1">{bad_cell}</row></sheetData></worksheet>"#
+        );
+        let dir = readonly_fixture(Some(&xml));
+        let path = dir.path().join("input.xlsx");
+
+        assert!(
+            Workbook::open(&path).is_err(),
+            "eager reader must reject malformed cell: {bad_cell}"
+        );
+        let wb = Workbook::open_readonly(&path).unwrap();
+        let err = wb
+            .active()
+            .unwrap()
+            .try_rows()
+            .find_map(Result::err)
+            .unwrap_or_else(|| panic!("readonly reader must reject malformed cell: {bad_cell}"));
+        assert!(err.to_string().contains("Hoja1"), "{err}");
+    }
+}
+
+#[test]
 fn readonly_reports_one_error_after_valid_rows() {
     for suffix in [
         r#"<row r="2"><c r="A2"></row></sheetData></worksheet>"#,
