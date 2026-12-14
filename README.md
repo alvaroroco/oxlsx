@@ -6,7 +6,7 @@ A high-performance Rust library for reading and writing `.xlsx` files with full 
 
 ## Status
 
-**v0.2.0** — phases 1–14 plus temporal values, style API additions, and Python type stubs. See [PyPI](https://pypi.org/project/oxlsx/) and [crates.io](https://crates.io/crates/oxlsx) for published packages.
+**v0.3.0** — phases 1–15 complete: eager and streaming `.xlsx`/`.xlsm` reads, atomic RMW saves, formula `data_only` and shared-formula expansion, macro preservation (`keep_vba`), and explicit pandas `ExcelWriter` + `Styler` support. See [PyPI](https://pypi.org/project/oxlsx/) and [crates.io](https://crates.io/crates/oxlsx) for published packages.
 
 | Phase | Scope | Status |
 |-------|-------|--------|
@@ -28,20 +28,15 @@ A high-performance Rust library for reading and writing `.xlsx` files with full 
 
 **openpyxl-migration additions (v0.1.1):** conditional formatting (`FormulaRule` / `CellIsRule`), sheet `auto_filter`, `PatternFill`, `get_column_letter` / `column_index_from_string`, and `dataframe_to_rows`.
 
-### New in v0.2.0
+### New in v0.3.0
 
-- Typed datetime, time, and duration values, including Python `datetime`, `time`, and `timedelta` support.
-- Strikethrough fonts, theme-color tint preservation, fill-color aliases, and cell row/column accessors.
-- Python type stubs for editor autocomplete and static analysis.
-- Atomic workbook saves with symbolic-link destination rejection.
+- **Streaming read-only hardening:** stream worksheets beyond 64 MiB directly from ZIP with bounded peak memory, explicit error propagation (`try_rows()` and `RowIter::error()`), and preserved formulas in streaming mode.
+- **Round-trip fidelity:** preserve sheet visibility (`visible`/`hidden`/`veryHidden`), active tab, styled blank cells, and significant whitespace in shared and inline strings (`xml:space="preserve"`).
+- **Macro-enabled `.xlsm` support:** `OpenOptions::keep_vba` / `load_workbook(..., keep_vba=True)` preserves `xl/vbaProject.bin`, `<workbookPr codeName="..."/>`, `vbaProject` relationships, and macro-enabled content types; `keep_vba=False` strips VBA cleanly.
+- **Advanced formula behavior:** `OpenOptions::data_only` / `load_workbook(..., data_only=True)` (eager and `open_readonly_with_options`), `t="str"` and `t="e"` decoding, shared formula expansion (`t="shared"`), explicit `OxlsxError::UnsupportedFormula` (`NotImplementedError` in Python) for `array`/`dataTable` formulas in formula mode, and stale `xl/calcChain.xml` stripping with `<calcPr fullCalcOnLoad="1"/>`.
+- **Pandas `ExcelWriter` & `Styler` adapter:** opt-in `oxlsx.register_pandas_writer()` enables `df.to_excel(..., engine="oxlsx")` and `df.style....to_excel(..., engine="oxlsx")` (with `pandas` kept optional), plus `Workbook.create_sheet`, sheet deletion/renaming, `Font(...)`, `set_cell_font`, and `set_cell_number_format` / `cell.number_format`.
 
-**Rust migration from v0.1.1:** this release includes source-breaking API changes:
-
-- Replace `Color::Theme(index)` with `Color::Theme(index, None)` (or `Some(tint)`); update matching patterns to accept the second field.
-- Include the new `Font.strike` field in complete struct literals, or use `..Default::default()`.
-- Handle `Value::DateTime`, `Value::Time`, and `Value::Duration` in exhaustive matches.
-
-The pandas `ExcelWriter` (`engine="oxlsx"`) and `Styler` adapter are available via explicit registration (`oxlsx.register_pandas_writer()`), keeping `pandas` optional.
+**Rust migration from v0.2.0:** this release adds a new `OxlsxError::UnsupportedFormula { cell, kind }` variant — handle it in exhaustive `match` expressions over `OxlsxError`.
 
 ## Install
 
@@ -49,9 +44,9 @@ The pandas `ExcelWriter` (`engine="oxlsx"`) and `Styler` adapter are available v
 ```toml
 # Cargo.toml
 [dependencies]
-oxlsx = "0.2.0"
+oxlsx = "0.3.0"
 ```
-> Or pin to a tag from git: `oxlsx = { git = "https://github.com/alvaroroco/oxlsx", tag = "v0.2.0" }`
+> Or pin to a tag from git: `oxlsx = { git = "https://github.com/alvaroroco/oxlsx", tag = "v0.3.0" }`
 
 ### Python (build from source via maturin)
 
@@ -66,7 +61,7 @@ To build from source, use [maturin](https://www.maturin.rs/). The wheel build (a
 ```bash
 pip install maturin
 maturin develop --release   # install into the active venv
-# or: maturin build --release  -> target/wheels/oxlsx-0.2.0-cp38-abi3-*.whl
+# or: maturin build --release  -> target/wheels/oxlsx-0.3.0-cp38-abi3-*.whl
 ```
 
 > Contributors running the in-crate PyO3 tests use the interpreter-linked path instead: `cargo test --locked --features python`.
@@ -487,13 +482,8 @@ cargo test --test readonly_memory -- --nocapture
 - [x] Sheet `auto_filter`; `PatternFill` + `ws.set_cell_fill`
 - [x] Utils — `get_column_letter`, `column_index_from_string`, `dataframe_to_rows`
 - [x] Distribution — abi3 wheels (CPython 3.8+), PyPI + crates.io, OIDC trusted publishing, release CI
-
-### 🔲 Planned
-
-- [ ] **Phase 15 — Pandas engine / tabular adapter**
-  - `engine="oxlsx"` integration via a dedicated adapter
-  - DataFrame ↔ XLSX mapping, headers/index handling, and type conversions
-  - Explicit adapter instead of monkeypatching by default
+- [x] Macro preservation (`keep_vba` for `.xlsm`) and advanced formulas (`data_only`, shared formulas, `t="str"`/`t="e"`, `calcChain.xml` stripping)
+- [x] **Phase 15 — Pandas `ExcelWriter` & `Styler` adapter** (`oxlsx.register_pandas_writer()`, explicit `engine="oxlsx"`, `Styler` CSS translation with documented boundary)
 
 ## License
 

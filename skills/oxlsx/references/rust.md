@@ -1,6 +1,6 @@
 # Rust consumer guide
 
-Target: oxlsx 0.2.0. Inspect the application's Cargo manifest and lockfile before changing dependencies. A minimal dependency is `oxlsx = "0.2.0"`; match the consuming project's toolchain requirements.
+Target: oxlsx 0.3.0. Inspect the application's Cargo manifest and lockfile before changing dependencies. A minimal dependency is `oxlsx = "0.3.0"`; match the consuming project's toolchain requirements.
 
 ## Create, style, save, and reopen
 
@@ -49,9 +49,8 @@ if let Some(sheet) = wb.active() {
 }
 ```
 
-- Rows are lazy `Vec<Cell>` items, not `Result` items: do not write `row?`.
-- In the published 0.2.0 API, row-stream setup failures can become empty iteration and XML errors can terminate iteration. Use eager reads when reported parse failures matter on that version.
-- On builds exposing `try_rows()` (not published 0.2.0), prefer `for row in sheet.try_rows() { let cells = row?; /* process cells */ }`. Consume the entire stream before accepting the import: even after the last row, the ZIP checksum can fail. The first error identifies the sheet and terminates the stream. With `rows()`, retain the iterator and inspect `rows.error()` after exhaustion instead.
+- Prefer `for row in sheet.try_rows() { let cells = row?; /* process cells */ }` (and `Workbook::open_readonly_with_options(path, OpenOptions::new().data_only(true))` for cached formula results). Consume the entire stream before accepting the import: even after the last row, the ZIP checksum can fail. The first error identifies the sheet and terminates the stream.
+- With the compatibility `rows()` iterator (lazy `Vec<Cell>` items, not `Result`), retain the iterator and inspect `rows.error()` after exhaustion to distinguish errors from clean EOF.
 - Styles and shared strings are loaded up front; streaming does not imply constant total memory.
 
 ## Types and style ownership
@@ -60,4 +59,4 @@ if let Some(sheet) = wb.active() {
 
 Use `Value::Formula("SUM(A1:A2)".into())`, without a leading `=`. A Rust string is not automatically the same as Python's formula assignment.
 
-Read `cell.font()` / `cell.fill()` as optional references. Use `Font { ..., ..Default::default() }` when changing a subset of fields. `Color::Theme(index, tint)` has two fields in 0.2.0; older single-field examples are incompatible. Prefer eight-digit `Color::Argb` values.
+Read `cell.font()` / `cell.fill()` / `cell.number_format()` as optional references. Use `Font { ..., ..Default::default() }` when changing a subset of fields. `Color::Theme(index, tint)` has two fields (`0.2.0+`); older single-field examples are incompatible. Prefer eight-digit `Color::Argb` values.

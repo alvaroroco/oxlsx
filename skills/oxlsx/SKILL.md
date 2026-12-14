@@ -15,8 +15,8 @@ Use for applications consuming oxlsx in Python or Rust, including workbook round
 
 ## Hard Rules
 
-- Check the installed oxlsx version and language before choosing APIs. These references target 0.2.0; Python and Rust are not interchangeable or fully openpyxl-compatible.
-- Use only exposed APIs. Do not invent Python `create_sheet`, `read_only`, `data_only`, `keep_vba`, writable `Cell.value`, or writable `Cell.font`.
+- Check the installed oxlsx version and language before choosing APIs. These references target 0.3.0; Python and Rust are not interchangeable or fully openpyxl-compatible.
+- Use only exposed APIs. Do not invent Python `read_only`, writable `Cell.value`, or writable `Cell.font` (use `ws["A1"] = value`, `ws.set_cell_font(...)`, `ws.set_cell_fill(...)`, `ws.set_cell_number_format(...)`).
 - Preserve the original workbook by saving to a new destination unless replacement is requested. Do not promise lossless preservation of arbitrary Excel features.
 - Store formulas without claiming evaluation. Treat external text beginning with `=` as potentially executable spreadsheet content in Python.
 
