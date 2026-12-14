@@ -21,6 +21,10 @@ on:
         type: choice
         options: [testpypi, pypi]
         default: testpypi
+      publish_crates:
+        description: "Also publish the Rust crate to crates.io (when target=pypi)"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -44,12 +48,12 @@ jobs:
             target: aarch64
             manylinux: auto
           # macOS: both Intel (x86_64) and Apple Silicon (aarch64) built on
-          # macos-14 (Apple Silicon) runners — x86_64 via cross-compile. This
-          # avoids the increasingly scarce/queued macos-13 Intel runners.
-          - runner: macos-14
+          # macos-15 (Apple Silicon) runners — x86_64 via cross-compile.
+          # (macos-14 was retired by GitHub Actions.)
+          - runner: macos-15
             target: x86_64
             manylinux: ""
-          - runner: macos-14
+          - runner: macos-15
             target: aarch64
             manylinux: ""
           # Windows x64.
@@ -151,7 +155,7 @@ jobs:
   # ---------------------------------------------------------------------------
   publish-crates:
     name: Publish to crates.io
-    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.target == 'pypi')
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.target == 'pypi' && inputs.publish_crates)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
