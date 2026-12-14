@@ -69,7 +69,45 @@ maturin develop --release   # install into the active venv
 # or: maturin build --release  -> target/wheels/oxlsx-0.2.0-cp38-abi3-*.whl
 ```
 
-> Contributors running the in-crate PyO3 tests use the interpreter-linked path instead: `cargo test --features python`.
+> Contributors running the in-crate PyO3 tests use the interpreter-linked path instead: `cargo test --locked --features python`.
+
+## Testing
+
+Pull requests run three separate CI checks in [`.github/workflows/ci.yml`](.github/workflows/ci.yml):
+
+1. **Default Rust checks** (no Python feature):
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+2. **Interpreter-linked PyO3 Rust tests** (`python` feature, kept separate from `extension-module` so `libpython` stays linked; uses Python 3.12 with PyO3 0.22):
+
+```bash
+PY_LIBDIR="$(python3.12 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
+LD_LIBRARY_PATH="${PY_LIBDIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+  PYO3_PYTHON="$(which python3.12)" \
+  cargo clippy --locked --features python --all-targets -- -D warnings
+LD_LIBRARY_PATH="${PY_LIBDIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+  PYO3_PYTHON="$(which python3.12)" \
+  cargo test --locked --features python
+```
+
+3. **Candidate wheel build and Python integration tests** (`extension-module` feature via `pyproject.toml`, installed into a clean virtual environment):
+
+```bash
+python3.12 -m venv .venv-build
+.venv-build/bin/python -m pip install "maturin>=1.4,<2.0"
+.venv-build/bin/maturin build --locked -i "$(which python3.12)" --out dist
+
+python3.12 -m venv .venv-test
+.venv-test/bin/python -m pip install --no-deps dist/oxlsx-*.whl
+.venv-test/bin/python -m pip install pytest openpyxl pandas
+.venv-test/bin/python -c 'import pathlib, sys, oxlsx; assert pathlib.Path(sys.prefix).resolve() in pathlib.Path(oxlsx.__file__).resolve().parents'
+.venv-test/bin/python -m pytest -v -rs tests/test_python.py
+```
 
 ## AI agent skill
 

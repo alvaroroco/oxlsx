@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   test:
     name: Test + Lint
@@ -37,3 +40,112 @@ jobs:
 
       - name: cargo test
         run: cargo test
+
+  python-rust:
+    name: PyO3 Rust Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-python-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-python-
+
+      - name: cargo clippy --features python
+        run: |
+          export PYO3_PYTHON="$(which python)"
+          cargo clippy --locked --features python --all-targets -- -D warnings
+
+      - name: cargo test --features python
+        run: |
+          PY_LIBDIR="$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
+          export LD_LIBRARY_PATH="${PY_LIBDIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          export PYO3_PYTHON="$(which python)"
+          cargo test --locked --features python
+
+  python-wheel:
+    name: Python Wheel + Integration Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-wheel-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-wheel-
+
+      - name: Build candidate wheel (extension-module)
+        run: |
+          python -m venv .venv-build
+          .venv-build/bin/python -m pip install --upgrade pip "maturin>=1.4,<2.0"
+          .venv-build/bin/maturin build --locked -i "$(which python)" --out dist
+          wheels=(dist/oxlsx-*.whl)
+          test "${#wheels[@]}" -eq 1
+          ls -la dist
+
+      - name: Install candidate wheel in clean test environment
+        run: |
+          python -m venv .venv-test
+          .venv-test/bin/python -m pip install --upgrade pip
+          .venv-test/bin/python -m pip install --no-deps dist/oxlsx-*.whl
+          .venv-test/bin/python -m pip install pytest openpyxl pandas
+
+      - name: Verify import resolves to candidate wheel
+        run: |
+          .venv-test/bin/python - <<'PY'
+          import importlib.metadata
+          import pathlib
+          import sys
+          import zipfile
+          import oxlsx
+
+          venv_root = pathlib.Path(sys.prefix).resolve()
+          module_path = pathlib.Path(oxlsx.__file__).resolve()
+          print(f"oxlsx version: {importlib.metadata.version('oxlsx')}")
+          print(f"oxlsx.__file__: {module_path}")
+
+          assert venv_root in module_path.parents, (
+              f"oxlsx resolved outside clean test venv {venv_root}: {module_path}"
+          )
+          wheels = list(pathlib.Path("dist").glob("oxlsx-*.whl"))
+          assert len(wheels) == 1, f"expected 1 candidate wheel, found {wheels}"
+          with zipfile.ZipFile(wheels[0]) as whl:
+              wheel_members = {pathlib.PurePosixPath(name).name for name in whl.namelist()}
+          assert module_path.name in wheel_members, (
+              f"imported module {module_path.name} not found in candidate wheel {wheels[0]}"
+          )
+          PY
+
+      - name: Run Python integration tests
+        run: .venv-test/bin/python -m pytest -v -rs tests/test_python.py
