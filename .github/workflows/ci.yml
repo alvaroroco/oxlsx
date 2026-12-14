@@ -147,5 +147,5 @@ jobs:
           )
           PY
 
-      - name: Run Python integration tests
-        run: .venv-test/bin/python -m pytest -v -rs tests/test_python.py
+      - name: Run Python integration and openpyxl parity tests
+        run: .venv-test/bin/python -m pytest -v -rs tests/test_python.py tests/test_openpyxl_parity.py

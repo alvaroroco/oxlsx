@@ -106,8 +106,26 @@ python3.12 -m venv .venv-test
 .venv-test/bin/python -m pip install --no-deps dist/oxlsx-*.whl
 .venv-test/bin/python -m pip install pytest openpyxl pandas
 .venv-test/bin/python -c 'import pathlib, sys, oxlsx; assert pathlib.Path(sys.prefix).resolve() in pathlib.Path(oxlsx.__file__).resolve().parents'
-.venv-test/bin/python -m pytest -v -rs tests/test_python.py
+.venv-test/bin/python -m pytest -v -rs tests/test_python.py tests/test_openpyxl_parity.py
 ```
+
+`tests/test_openpyxl_parity.py` edits one unrelated cell in openpyxl-authored
+workbooks (without modifying original fixtures), reopens the temporary output
+with `openpyxl`, and reports any mismatch by sheet, coordinate, and property.
+Intentional differences normalized by that suite:
+
+- **String storage:** `openpyxl` writes inline strings by default, while `oxlsx`
+  writes `xl/sharedStrings.xml` with `xml:space="preserve"` when needed; both
+  decode to identical text.
+- **Formula caches:** `oxlsx` preserves formula text (`data_only=False`) and
+  does not evaluate or re-emit cached `<v>` results (`data_only=True`).
+- **Default color sentinels:** unset colors (`rgb="00000000"` or `indexed=64` in
+  `openpyxl`, omitted in `oxlsx`) normalize to `None`.
+- **Unmodeled style sub-elements:** `borders`, `alignment`, and `protection` are
+  not yet preserved on read-modify-write; parity checks modeled `font`, `fill`,
+  and `number_format`.
+- **Unstyled blanks:** unstyled blank cells are omitted on save, while styled
+  blank cells keep their formatting with value `None`.
 
 ## AI agent skill
 
