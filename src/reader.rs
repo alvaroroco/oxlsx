@@ -7,7 +7,7 @@ use crate::sheet_rels::{
     relation_target_for_type, relation_targets_for_type, resolve_sheet_target, sheet_rels_path,
 };
 use crate::table::{RawTable, Table, derive_columns_from_header, parse_table_xml};
-use crate::workbook_rels::{SheetState, parse_sheet_metadata};
+use crate::workbook_rels::{SheetState, normalize_target, parse_workbook_metadata};
 use crate::xml::attr_value;
 use crate::{
     Fill, Font, Hyperlink, OxlsxError, ReadonlyWorkbook, SharedStrings, StyleId, StyleSheet,
@@ -1175,6 +1175,27 @@ fn shift_dimension_map(map: &mut HashMap<u32, f64>, start: u32, delta: i64) {
     *map = rebuilt;
 }
 
+/// Options controlling how [`Workbook::open_with_options`] reads and retains
+/// optional workbook features.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OpenOptions {
+    /// Preserve macro-enabled (`.xlsm`) VBA project parts, relationships,
+    /// `workbookPr/@codeName`, and macro-enabled content types on save.
+    /// Defaults to `false`, mirroring `openpyxl.load_workbook(..., keep_vba=False)`.
+    pub keep_vba: bool,
+}
+
+impl OpenOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn keep_vba(mut self, keep_vba: bool) -> Self {
+        self.keep_vba = keep_vba;
+        self
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Workbook {
     sheets: Vec<Worksheet>,
@@ -1183,6 +1204,10 @@ pub struct Workbook {
     pub(crate) original_styles: Option<Arc<StyleSheet>>,
     pub(crate) original_sheet_rels: Vec<Vec<SheetRelEntry>>,
     pub(crate) extra_defined_names: Vec<String>,
+    pub(crate) keep_vba: bool,
+    pub(crate) vba_project_target: Option<String>,
+    pub(crate) workbook_code_name: Option<String>,
+    pub(crate) source_has_vba: bool,
     defined_names: crate::DefinedNames,
 }
 
@@ -1195,11 +1220,22 @@ impl Workbook {
             original_styles: None,
             original_sheet_rels: vec![Vec::new()],
             extra_defined_names: Vec::new(),
+            keep_vba: false,
+            vba_project_target: None,
+            workbook_code_name: None,
+            source_has_vba: false,
             defined_names: crate::DefinedNames::default(),
         }
     }
 
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, OxlsxError> {
+        Self::open_with_options(path, OpenOptions::default())
+    }
+
+    pub fn open_with_options<P: AsRef<Path>>(
+        path: P,
+        options: OpenOptions,
+    ) -> Result<Self, OxlsxError> {
         let source_path = path.as_ref().to_path_buf();
         let file = File::open(&source_path)?;
         let mut archive = zip::ZipArchive::new(file).map_err(|err| match err {
@@ -1225,6 +1261,8 @@ impl Workbook {
         let (
             sheet_refs,
             active_index,
+            workbook_code_name,
+            vba_project_target,
             print_defined_names,
             sheet_local_defined_names,
             defined_names,
@@ -1249,7 +1287,7 @@ impl Workbook {
                 bytes
             };
 
-            let (sheet_refs, active_index) = parse_sheet_metadata(
+            let meta = parse_workbook_metadata(
                 workbook_xml.as_slice(),
                 BufReader::new(Cursor::new(rels_xml)),
             )?;
@@ -1260,17 +1298,38 @@ impl Workbook {
                 extra_defined_names,
             ) = parse_workbook_defined_names(
                 BufReader::new(Cursor::new(workbook_xml)),
-                sheet_refs.len(),
+                meta.sheets.len(),
             )?;
 
             (
-                sheet_refs,
-                active_index,
+                meta.sheets,
+                meta.active_index,
+                meta.code_name,
+                meta.vba_project_target,
                 print_defined_names,
                 sheet_local_defined_names,
                 defined_names,
                 extra_defined_names,
             )
+        };
+
+        let source_has_vba = vba_project_target.is_some()
+            || (0..archive.len()).any(|idx| {
+                archive
+                    .name_for_index(idx)
+                    .is_some_and(crate::writer::is_vba_part)
+            });
+
+        let (vba_project_target, workbook_code_name) = if options.keep_vba {
+            if let Some(ref target) = vba_project_target {
+                let zip_path = normalize_target(target);
+                archive
+                    .by_name(&zip_path)
+                    .map_err(|_| OxlsxError::MissingPart(zip_path.clone()))?;
+            }
+            (vba_project_target, workbook_code_name)
+        } else {
+            (None, None)
         };
 
         let mut sheets = Vec::with_capacity(sheet_refs.len());
@@ -1390,8 +1449,16 @@ impl Workbook {
             original_styles: Some(styles),
             original_sheet_rels,
             extra_defined_names,
+            keep_vba: options.keep_vba,
+            vba_project_target,
+            workbook_code_name,
+            source_has_vba,
             defined_names,
         })
+    }
+
+    pub fn keep_vba(&self) -> bool {
+        self.keep_vba
     }
 
     pub fn open_readonly<P: AsRef<Path>>(path: P) -> Result<ReadonlyWorkbook, OxlsxError> {
@@ -2520,6 +2587,10 @@ mod tests {
             original_sheet_rels: vec![Vec::new(), Vec::new()],
             extra_defined_names: Vec::new(),
             defined_names: crate::DefinedNames::default(),
+            keep_vba: false,
+            vba_project_target: None,
+            workbook_code_name: None,
+            source_has_vba: false,
         };
 
         assert_eq!(wb.sheet(0).unwrap().title(), "Empleados");

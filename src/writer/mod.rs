@@ -11,6 +11,7 @@ use std::path::Path;
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
+pub(crate) use self::package::is_vba_part;
 use self::package::{
     commit_atomic, copy_unknown_entries, write_content_types, write_content_types_from_source,
     write_root_rels,
@@ -202,7 +203,11 @@ fn write_xlsx_to_path(
         written_entries.insert("[Content_Types].xml".to_string());
         write_root_rels(&mut zip, options)?;
         written_entries.insert("_rels/.rels".to_string());
-    } else if has_shared_strings || !commented_sheets.is_empty() || total_tables > 0 {
+    } else if has_shared_strings
+        || !commented_sheets.is_empty()
+        || total_tables > 0
+        || (wb.source_has_vba && !wb.keep_vba)
+    {
         write_content_types_from_source(
             &mut zip,
             options,
@@ -210,6 +215,7 @@ fn write_xlsx_to_path(
             &commented_sheets,
             total_tables,
             has_shared_strings,
+            wb.keep_vba,
         )?;
         written_entries.insert("[Content_Types].xml".to_string());
     }
@@ -217,7 +223,18 @@ fn write_xlsx_to_path(
     write_workbook_xml(&mut zip, options, wb)?;
     written_entries.insert("xl/workbook.xml".to_string());
 
-    write_workbook_rels(&mut zip, options, sheets.len(), has_shared_strings)?;
+    let vba_target = if wb.keep_vba {
+        wb.vba_project_target.as_deref()
+    } else {
+        None
+    };
+    write_workbook_rels(
+        &mut zip,
+        options,
+        sheets.len(),
+        has_shared_strings,
+        vba_target,
+    )?;
     written_entries.insert("xl/_rels/workbook.xml.rels".to_string());
 
     write_styles_xml(&mut zip, options, &collected)?;
@@ -385,6 +402,7 @@ fn write_xlsx_to_path(
             &written_entries,
             sheets.len(),
             preserve_original,
+            wb.keep_vba,
         )?;
     }
 

@@ -23,7 +23,7 @@ pub use defined_names::{DefinedName, DefinedNames};
 pub use error::OxlsxError;
 pub use hyperlink::Hyperlink;
 pub use reader::Value;
-pub use reader::{Cell, Workbook, Worksheet};
+pub use reader::{Cell, OpenOptions, Workbook, Worksheet};
 pub use readonly::{ReadonlyWorkbook, ReadonlyWorksheet, RowIter};
 pub use shared_strings::SharedStrings;
 pub use styles::{Color, Dxf, Fill, Font, StyleId, StyleSheet};

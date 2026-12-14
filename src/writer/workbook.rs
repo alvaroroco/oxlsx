@@ -1,5 +1,5 @@
 use super::xml::{write_empty, write_end, write_start, write_zip_entry, xml_writer_with_decl};
-use crate::workbook_rels::SheetState;
+use crate::workbook_rels::{SheetState, VBA_PROJECT_REL_TYPE};
 use crate::{OxlsxError, Value, Workbook, Worksheet, defined_names};
 use indexmap::IndexMap;
 use quick_xml::events::{BytesStart, BytesText, Event};
@@ -113,6 +113,12 @@ pub(super) fn write_workbook_xml(
         ],
     )?;
 
+    if wb.keep_vba
+        && let Some(code_name) = wb.workbook_code_name.as_deref()
+    {
+        write_empty(&mut xml, "workbookPr", &[("codeName", code_name)])?;
+    }
+
     write_start(&mut xml, "bookViews", &[])?;
     write_empty(
         &mut xml,
@@ -152,6 +158,7 @@ pub(super) fn write_workbook_rels(
     options: SimpleFileOptions,
     sheet_count: usize,
     has_shared_strings: bool,
+    vba_project_target: Option<&str>,
 ) -> Result<(), OxlsxError> {
     let mut xml = xml_writer_with_decl()?;
     write_start(
@@ -190,8 +197,10 @@ pub(super) fn write_workbook_rels(
             ],
         )?;
     }
+    let mut next_rid = sheet_count + 2;
     if has_shared_strings {
-        let rid = format!("rId{}", sheet_count + 2);
+        let rid = format!("rId{next_rid}");
+        next_rid += 1;
         write_empty(
             &mut xml,
             "Relationship",
@@ -202,6 +211,18 @@ pub(super) fn write_workbook_rels(
                     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings",
                 ),
                 ("Target", "sharedStrings.xml"),
+            ],
+        )?;
+    }
+    if let Some(target) = vba_project_target {
+        let rid = format!("rId{next_rid}");
+        write_empty(
+            &mut xml,
+            "Relationship",
+            &[
+                ("Id", rid.as_str()),
+                ("Type", VBA_PROJECT_REL_TYPE),
+                ("Target", target),
             ],
         )?;
     }

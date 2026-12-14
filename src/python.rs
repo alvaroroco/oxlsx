@@ -4,7 +4,7 @@
 use crate::coords::{column_index_from_letters, column_letter_from_index, rc_to_a1};
 use crate::{
     Cell, Color, Comment, ConditionalRule, DefinedName, DefinedNames, Dxf, Fill, Font, Hyperlink,
-    OxlsxError, StyleSheet, Table, TableColumn, TableStyleInfo, Value, Workbook,
+    OpenOptions, OxlsxError, StyleSheet, Table, TableColumn, TableStyleInfo, Value, Workbook,
 };
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use pyo3::prelude::*;
@@ -40,11 +40,10 @@ fn oxlsx(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
 }
 
 #[pyfunction]
-fn load_workbook(path: &str) -> PyResult<PyWorkbook> {
-    let inner = match Workbook::open(path) {
-        Ok(workbook) => workbook,
-        Err(err) => return Err(map_oxlsx_error(err)),
-    };
+#[pyo3(signature = (path, keep_vba = false))]
+fn load_workbook(path: &str, keep_vba: bool) -> PyResult<PyWorkbook> {
+    let inner = Workbook::open_with_options(path, OpenOptions::new().keep_vba(keep_vba))
+        .map_err(map_oxlsx_error)?;
     Ok(PyWorkbook::from_workbook(inner))
 }
 

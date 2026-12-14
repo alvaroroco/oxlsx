@@ -1,7 +1,7 @@
 use chrono::{Duration, NaiveDate, NaiveDateTime, NaiveTime};
 use oxlsx::{
-    Color, Comment, ConditionalRule, Dxf, Fill, Font, OxlsxError, StyleId, Table, TableStyleInfo,
-    Value, Workbook,
+    Color, Comment, ConditionalRule, Dxf, Fill, Font, OpenOptions, OxlsxError, StyleId, Table,
+    TableStyleInfo, Value, Workbook,
 };
 use std::env;
 use std::fs;
@@ -4246,4 +4246,184 @@ fn test_round_trip_strike_and_tint() {
         }
         other => panic!("B2 fill color must remain Color::Theme after parse, got {other:?}"),
     }
+}
+
+// ── Issue #85 (#47 sub-slice 2): Macro-enabled (.xlsm) keep_vba support ──────
+
+fn make_xlsm_fixture(include_vba_binary: bool) -> (tempfile::TempDir, Vec<u8>, Vec<u8>) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("macro.xlsm");
+    let vba_bytes = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1synthetic-vba-project-payload".to_vec();
+    let vba_data_bytes =
+        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><vbaSuppData/>"#.to_vec();
+
+    let mut source = ZipArchive::new(fs::File::open("samples/test.xlsx").unwrap()).unwrap();
+    let mut writer = ZipWriter::new(fs::File::create(&path).unwrap());
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+
+    for i in 0..source.len() {
+        let mut entry = source.by_index(i).unwrap();
+        let name = entry.name().to_string();
+        match name.as_str() {
+            "[Content_Types].xml" => {
+                let mut xml = String::new();
+                entry.read_to_string(&mut xml).unwrap();
+                xml = xml.replace(
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
+                    "application/vnd.ms-excel.sheet.macroEnabled.main+xml",
+                );
+                xml = xml.replace(
+                    "</Types>",
+                    concat!(
+                        r#"<Default Extension="bin" ContentType="application/vnd.ms-office.vbaProject"/>"#,
+                        r#"<Override PartName="/xl/vbaData.xml" ContentType="application/vnd.ms-word.vbaData+xml"/>"#,
+                        "</Types>",
+                    ),
+                );
+                writer.start_file(&name, options).unwrap();
+                writer.write_all(xml.as_bytes()).unwrap();
+            }
+            "xl/workbook.xml" => {
+                let mut xml = String::new();
+                entry.read_to_string(&mut xml).unwrap();
+                xml = xml.replace(
+                    "<bookViews>",
+                    r#"<workbookPr codeName="ThisWorkbook"/><bookViews>"#,
+                );
+                writer.start_file(&name, options).unwrap();
+                writer.write_all(xml.as_bytes()).unwrap();
+            }
+            "xl/_rels/workbook.xml.rels" => {
+                let mut xml = String::new();
+                entry.read_to_string(&mut xml).unwrap();
+                xml = xml.replace(
+                    "</Relationships>",
+                    r#"<Relationship Id="rId99" Type="http://schemas.microsoft.com/office/2006/relationships/vbaProject" Target="vbaProject.bin"/></Relationships>"#,
+                );
+                writer.start_file(&name, options).unwrap();
+                writer.write_all(xml.as_bytes()).unwrap();
+            }
+            _ => writer.raw_copy_file(entry).unwrap(),
+        }
+    }
+
+    if include_vba_binary {
+        writer.start_file("xl/vbaProject.bin", options).unwrap();
+        writer.write_all(&vba_bytes).unwrap();
+        writer.start_file("xl/vbaData.xml", options).unwrap();
+        writer.write_all(&vba_data_bytes).unwrap();
+    }
+
+    writer.finish().unwrap();
+    (dir, vba_bytes, vba_data_bytes)
+}
+
+#[test]
+fn xlsm_keep_vba_preserves_vba_project_rels_code_name_and_content_type() {
+    let (dir, vba_bytes, vba_data_bytes) = make_xlsm_fixture(true);
+    let src = dir.path().join("macro.xlsm");
+    let out = dir.path().join("edited.xlsm");
+
+    let mut wb = Workbook::open_with_options(&src, OpenOptions::new().keep_vba(true)).unwrap();
+    assert!(wb.keep_vba());
+    wb.active_mut().unwrap().set_cell("A2", " 001 ");
+    wb.save(&out).unwrap();
+
+    // Byte-for-byte VBA parts preserved.
+    let mut zip = ZipArchive::new(fs::File::open(&out).unwrap()).unwrap();
+    let mut saved_vba = Vec::new();
+    zip.by_name("xl/vbaProject.bin")
+        .expect("xl/vbaProject.bin must be preserved")
+        .read_to_end(&mut saved_vba)
+        .unwrap();
+    assert_eq!(saved_vba, vba_bytes);
+
+    let mut saved_vba_data = Vec::new();
+    zip.by_name("xl/vbaData.xml")
+        .expect("xl/vbaData.xml must be preserved")
+        .read_to_end(&mut saved_vba_data)
+        .unwrap();
+    assert_eq!(saved_vba_data, vba_data_bytes);
+
+    // workbook.xml.rels carries vbaProject relationship with unique rIds.
+    let wb_rels = read_zip_entry(&out, "xl/_rels/workbook.xml.rels");
+    assert!(
+        wb_rels.contains("http://schemas.microsoft.com/office/2006/relationships/vbaProject"),
+        "missing vbaProject rel: {wb_rels}"
+    );
+    assert!(wb_rels.contains(r#"Target="vbaProject.bin""#), "{wb_rels}");
+    let ids = relationship_ids(&wb_rels);
+    let mut unique = ids.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), ids.len(), "duplicate rIds in {wb_rels}");
+
+    // workbook.xml preserves workbookPr/@codeName before <bookViews>.
+    let wb_xml = read_zip_entry(&out, "xl/workbook.xml");
+    let pr_pos = wb_xml
+        .find(r#"<workbookPr codeName="ThisWorkbook"/>"#)
+        .expect("workbookPr codeName must be preserved");
+    let views_pos = wb_xml.find("<bookViews>").expect("bookViews present");
+    assert!(pr_pos < views_pos, "workbookPr must precede bookViews");
+
+    // [Content_Types].xml preserves macro-enabled workbook & VBA types.
+    let ct_xml = read_zip_entry(&out, "[Content_Types].xml");
+    assert!(
+        ct_xml.contains("application/vnd.ms-excel.sheet.macroEnabled.main+xml"),
+        "macro-enabled workbook content type lost: {ct_xml}"
+    );
+    assert!(
+        ct_xml.contains("application/vnd.ms-office.vbaProject"),
+        "vbaProject content type lost: {ct_xml}"
+    );
+
+    // Reopens cleanly with keep_vba(true).
+    let reopened = Workbook::open_with_options(&out, OpenOptions::new().keep_vba(true)).unwrap();
+    assert!(reopened.keep_vba());
+    let ws = reopened.active().unwrap();
+    assert_eq!(ws.cell("A1").unwrap().text(), Some("Hola"));
+    assert_eq!(ws.cell("A2").unwrap().text(), Some(" 001 "));
+}
+
+#[test]
+fn xlsm_default_open_strips_vba_parts_rels_and_macro_content_type() {
+    let (dir, _, _) = make_xlsm_fixture(true);
+    let src = dir.path().join("macro.xlsm");
+    let out = dir.path().join("clean.xlsx");
+
+    let mut wb = Workbook::open(&src).unwrap();
+    assert!(!wb.keep_vba());
+    wb.active_mut().unwrap().set_cell("C1", 99.0_f64);
+    wb.save(&out).unwrap();
+
+    assert!(!zip_has_entry(&out, "xl/vbaProject.bin"));
+    assert!(!zip_has_entry(&out, "xl/vbaData.xml"));
+
+    let wb_rels = read_zip_entry(&out, "xl/_rels/workbook.xml.rels");
+    assert!(!wb_rels.contains("vbaProject"), "{wb_rels}");
+
+    let wb_xml = read_zip_entry(&out, "xl/workbook.xml");
+    assert!(!wb_xml.contains("codeName"), "{wb_xml}");
+
+    let ct_xml = read_zip_entry(&out, "[Content_Types].xml");
+    assert!(
+        ct_xml
+            .contains("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"),
+        "expected standard xlsx workbook content type: {ct_xml}"
+    );
+    assert!(!ct_xml.contains("macroEnabled"), "{ct_xml}");
+    assert!(!ct_xml.contains("vbaProject"), "{ct_xml}");
+    assert!(!ct_xml.contains("vbaData"), "{ct_xml}");
+}
+
+#[test]
+fn xlsm_keep_vba_fails_explicitly_when_vba_part_missing() {
+    let (dir, _, _) = make_xlsm_fixture(false);
+    let broken = dir.path().join("macro.xlsm");
+
+    let err = Workbook::open_with_options(&broken, OpenOptions::new().keep_vba(true)).unwrap_err();
+    assert!(
+        matches!(err, OxlsxError::MissingPart(ref part) if part.contains("vbaProject.bin")),
+        "expected MissingPart for vbaProject.bin, got: {err:?}"
+    );
 }

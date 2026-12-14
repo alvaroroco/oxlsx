@@ -5,6 +5,9 @@ use quick_xml::events::Event;
 use std::collections::HashMap;
 use std::io::BufRead;
 
+pub(crate) const VBA_PROJECT_REL_TYPE: &str =
+    "http://schemas.microsoft.com/office/2006/relationships/vbaProject";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SheetRef {
     pub name: String,
@@ -30,23 +33,32 @@ pub(crate) struct SheetMetadata {
     pub state: SheetState,
 }
 
+pub(crate) struct WorkbookMetadata {
+    pub sheets: Vec<SheetMetadata>,
+    pub active_index: usize,
+    pub code_name: Option<String>,
+    /// Relative target inside `xl/` (e.g. `"vbaProject.bin"`), if a `vbaProject`
+    /// relationship is present in `xl/_rels/workbook.xml.rels`.
+    pub vba_project_target: Option<String>,
+}
+
 pub fn parse_sheet_refs<R1: BufRead, R2: BufRead>(
     workbook_xml: R1,
     rels_xml: R2,
 ) -> Result<(Vec<SheetRef>, usize), OxlsxError> {
-    let (sheets, active_index) = parse_sheet_metadata(workbook_xml, rels_xml)?;
+    let meta = parse_workbook_metadata(workbook_xml, rels_xml)?;
     Ok((
-        sheets.into_iter().map(|s| s.reference).collect(),
-        active_index,
+        meta.sheets.into_iter().map(|s| s.reference).collect(),
+        meta.active_index,
     ))
 }
 
-pub(crate) fn parse_sheet_metadata<R1: BufRead, R2: BufRead>(
+pub(crate) fn parse_workbook_metadata<R1: BufRead, R2: BufRead>(
     workbook_xml: R1,
     rels_xml: R2,
-) -> Result<(Vec<SheetMetadata>, usize), OxlsxError> {
-    let (sheet_entries, active_index) = parse_workbook(workbook_xml)?;
-    let rels = parse_rels(rels_xml)?;
+) -> Result<WorkbookMetadata, OxlsxError> {
+    let (sheet_entries, active_index, code_name) = parse_workbook(workbook_xml)?;
+    let (rels, vba_project_target) = parse_rels(rels_xml)?;
 
     let mut sheets = Vec::with_capacity(sheet_entries.len());
     for SheetEntry {
@@ -65,20 +77,35 @@ pub(crate) fn parse_sheet_metadata<R1: BufRead, R2: BufRead>(
         });
     }
 
-    Ok((sheets, active_index))
+    Ok(WorkbookMetadata {
+        sheets,
+        active_index,
+        code_name,
+        vba_project_target,
+    })
 }
 
-fn parse_workbook<R: BufRead>(reader: R) -> Result<(Vec<SheetEntry>, usize), OxlsxError> {
+fn parse_workbook<R: BufRead>(
+    reader: R,
+) -> Result<(Vec<SheetEntry>, usize, Option<String>), OxlsxError> {
     let mut xml = Reader::from_reader(reader);
     xml.config_mut().trim_text(true);
 
     let mut buf = Vec::new();
     let mut sheet_entries = Vec::new();
     let mut active_index = 0usize;
+    let mut code_name = None;
 
     loop {
         match xml.read_event_into(&mut buf)? {
             Event::Start(e) | Event::Empty(e) => match e.local_name().as_ref() {
+                b"workbookPr" => {
+                    if let Some(value) = attr_value(&e, b"codeName")?
+                        && !value.is_empty()
+                    {
+                        code_name = Some(value);
+                    }
+                }
                 b"sheet" => {
                     let rel_id = attr_value(&e, b"r:id")?.or(attr_value(&e, b"id")?);
                     if let (Some(name), Some(rel_id)) = (attr_value(&e, b"name")?, rel_id) {
@@ -109,15 +136,18 @@ fn parse_workbook<R: BufRead>(reader: R) -> Result<(Vec<SheetEntry>, usize), Oxl
         buf.clear();
     }
 
-    Ok((sheet_entries, active_index))
+    Ok((sheet_entries, active_index, code_name))
 }
 
-fn parse_rels<R: BufRead>(reader: R) -> Result<HashMap<String, String>, OxlsxError> {
+fn parse_rels<R: BufRead>(
+    reader: R,
+) -> Result<(HashMap<String, String>, Option<String>), OxlsxError> {
     let mut xml = Reader::from_reader(reader);
     xml.config_mut().trim_text(true);
 
     let mut buf = Vec::new();
     let mut rels = HashMap::new();
+    let mut vba_project_target = None;
 
     loop {
         match xml.read_event_into(&mut buf)? {
@@ -128,6 +158,15 @@ fn parse_rels<R: BufRead>(reader: R) -> Result<HashMap<String, String>, OxlsxErr
                         (attr_value(&e, b"Id")?, attr_value(&e, b"Target")?)
                 {
                     rels.insert(id, normalize_target(&target));
+                } else if rel_type.as_deref() == Some(VBA_PROJECT_REL_TYPE)
+                    && let Some(target) = attr_value(&e, b"Target")?
+                {
+                    let relative = target
+                        .strip_prefix("/xl/")
+                        .or_else(|| target.strip_prefix("xl/"))
+                        .unwrap_or(target.as_str())
+                        .to_string();
+                    vba_project_target = Some(relative);
                 }
             }
             Event::Eof => break,
@@ -136,10 +175,10 @@ fn parse_rels<R: BufRead>(reader: R) -> Result<HashMap<String, String>, OxlsxErr
         buf.clear();
     }
 
-    Ok(rels)
+    Ok((rels, vba_project_target))
 }
 
-fn normalize_target(target: &str) -> String {
+pub(crate) fn normalize_target(target: &str) -> String {
     if let Some(stripped) = target.strip_prefix('/') {
         return stripped.to_string();
     }
