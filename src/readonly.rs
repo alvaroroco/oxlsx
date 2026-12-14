@@ -1,5 +1,5 @@
 use crate::coords::{column_index, column_name};
-use crate::reader::CellDecoder;
+use crate::reader::{CellDecoder, CellEvent, worksheet_xml_reader};
 use crate::workbook_rels::parse_sheet_refs;
 use crate::xml::attr_value;
 use crate::{Cell, OxlsxError, SharedStrings, StyleSheet};
@@ -205,8 +205,7 @@ impl<R: BufRead> RowIter<R> {
         dimension_cols: Option<usize>,
         sheet_name: String,
     ) -> Self {
-        let mut xml = Reader::from_reader(reader);
-        xml.config_mut().trim_text(false);
+        let xml = worksheet_xml_reader(reader);
         Self {
             xml,
             decoder: CellDecoder::new_arc(shared_strings),
@@ -263,99 +262,47 @@ impl<R: BufRead> RowIter<R> {
                     _ => return Err(OxlsxError::InvalidFormat("content after worksheet".into())),
                 }
             }
-            match event {
-                Event::End(ref e) if e.local_name().as_ref() == b"worksheet" => {
-                    worksheet_closed = true;
+            let in_row = self.in_row;
+            let row_cells = &mut self.row_cells;
+            if self.decoder.handle_event(&event, &self.styles, |cell| {
+                if in_row
+                    && let Some(col) =
+                        column_index(cell.reference()).and_then(|c| usize::try_from(c).ok())
+                {
+                    row_cells.push((col, cell));
                 }
-                Event::Empty(ref e) if e.local_name().as_ref() == b"worksheet" => {
-                    worksheet_closed = true;
-                }
-                Event::Start(ref e) if e.local_name().as_ref() == b"row" => {
-                    self.in_row = true;
-                    self.row_cells.clear();
-                    self.current_row_num =
-                        row_number(e)?.unwrap_or(self.current_row_num.saturating_add(1));
-                }
-                Event::End(ref e) if e.local_name().as_ref() == b"row" => {
-                    self.in_row = false;
-                    let row = materialize_row(
-                        &mut self.row_cells,
-                        self.current_row_num,
-                        self.styles.clone(),
-                        self.dimension_cols,
-                    );
-                    return Ok(Some(row));
-                }
-                Event::Start(ref e) if e.local_name().as_ref() == b"c" => {
-                    self.decoder.start_cell(e)?;
-                }
-                Event::Empty(ref e) if e.local_name().as_ref() == b"c" => {
-                    self.decoder.start_cell(e)?;
-                    if self.in_row
-                        && let Some(cell) = self.decoder.finish_cell(self.styles.clone())
-                        && let Some(col) =
-                            column_index(cell.reference()).and_then(|c| usize::try_from(c).ok())
-                    {
-                        self.row_cells.push((col, cell));
+            })? == CellEvent::Ignored
+            {
+                match event {
+                    Event::End(ref e) if e.local_name().as_ref() == b"worksheet" => {
+                        worksheet_closed = true;
                     }
-                }
-                Event::Start(ref e) if e.local_name().as_ref() == b"v" => {
-                    self.decoder.start_value();
-                }
-                Event::Start(ref e) if e.local_name().as_ref() == b"f" => {
-                    self.decoder.start_formula();
-                }
-                Event::Start(ref e)
-                    if self.decoder.in_inline_str() && e.local_name().as_ref() == b"is" =>
-                {
-                    self.decoder.start_inline_str();
-                }
-                Event::Start(ref e)
-                    if self.decoder.in_inline_str() && e.local_name().as_ref() == b"t" =>
-                {
-                    self.decoder.start_inline_text();
-                }
-                Event::Empty(ref e)
-                    if self.decoder.in_inline_str() && e.local_name().as_ref() == b"t" =>
-                {
-                    self.decoder.end_inline_text();
-                }
-                Event::Text(ref t) if self.decoder.in_value() => {
-                    self.decoder.push_value_text(&t.unescape()?);
-                }
-                Event::Text(ref t) if self.decoder.in_formula() => {
-                    self.decoder.push_formula_text(&t.unescape()?);
-                }
-                Event::Text(ref t) if self.decoder.in_inline_text() => {
-                    self.decoder.push_inline_text(&t.unescape()?);
-                }
-                Event::End(ref e) if e.local_name().as_ref() == b"v" => {
-                    self.decoder.end_value(&self.styles);
-                }
-                Event::End(ref e) if e.local_name().as_ref() == b"f" => {
-                    self.decoder.end_formula();
-                }
-                Event::End(ref e) if e.local_name().as_ref() == b"t" => {
-                    self.decoder.end_inline_text();
-                }
-                Event::End(ref e) if e.local_name().as_ref() == b"is" => {
-                    self.decoder.end_inline_str();
-                }
-                Event::End(ref e) if e.local_name().as_ref() == b"c" => {
-                    if self.in_row
-                        && let Some(cell) = self.decoder.finish_cell(self.styles.clone())
-                        && let Some(col) =
-                            column_index(cell.reference()).and_then(|c| usize::try_from(c).ok())
-                    {
-                        self.row_cells.push((col, cell));
+                    Event::Empty(ref e) if e.local_name().as_ref() == b"worksheet" => {
+                        worksheet_closed = true;
                     }
+                    Event::Start(ref e) if e.local_name().as_ref() == b"row" => {
+                        self.in_row = true;
+                        self.row_cells.clear();
+                        self.current_row_num =
+                            row_number(e)?.unwrap_or(self.current_row_num.saturating_add(1));
+                    }
+                    Event::End(ref e) if e.local_name().as_ref() == b"row" => {
+                        self.in_row = false;
+                        let row = materialize_row(
+                            &mut self.row_cells,
+                            self.current_row_num,
+                            self.styles.clone(),
+                            self.dimension_cols,
+                        );
+                        return Ok(Some(row));
+                    }
+                    // quick-xml can report EOF with unclosed elements. Require
+                    // the worksheet end, then read through EOF to verify the CRC.
+                    Event::Eof => {
+                        return Err(OxlsxError::InvalidFormat("incomplete worksheet XML".into()));
+                    }
+                    _ => {}
                 }
-                // quick-xml can report EOF with unclosed elements. Require
-                // the worksheet end, then read through EOF to verify the CRC.
-                Event::Eof => {
-                    return Err(OxlsxError::InvalidFormat("incomplete worksheet XML".into()));
-                }
-                _ => {}
             }
         }
     }

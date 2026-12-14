@@ -1483,13 +1483,18 @@ struct RawHyperlink {
     display: Option<String>,
 }
 
+pub(crate) fn worksheet_xml_reader<R: BufRead>(reader: R) -> Reader<R> {
+    let mut xml = Reader::from_reader(reader);
+    xml.config_mut().trim_text(false);
+    xml
+}
+
 fn parse_sheet<R: BufRead>(
     reader: R,
     styles: Arc<StyleSheet>,
     shared_strings: &[String],
 ) -> Result<(Worksheet, Vec<RawHyperlink>), OxlsxError> {
-    let mut xml = Reader::from_reader(reader);
-    xml.config_mut().trim_text(false);
+    let mut xml = worksheet_xml_reader(reader);
 
     let mut buf = Vec::new();
     let mut decoder = CellDecoder::new(shared_strings);
@@ -1504,133 +1509,83 @@ fn parse_sheet<R: BufRead>(
     let mut conditional_formatting: Vec<ConditionalFormatting> = Vec::new();
 
     loop {
-        match xml.read_event_into(&mut buf)? {
-            Event::Start(e) if e.local_name().as_ref() == b"c" => {
-                decoder.start_cell(&e)?;
-            }
-            Event::Empty(e) if e.local_name().as_ref() == b"c" => {
-                decoder.start_cell(&e)?;
-                if let Some(cell) = decoder.finish_cell(Arc::clone(&styles))
-                    && cell.style_id() != StyleId::default()
+        let event = xml.read_event_into(&mut buf)?;
+        if decoder.handle_event(&event, &styles, |cell| {
+            cells.insert(cell.reference().to_string(), cell);
+        })? == CellEvent::Ignored
+        {
+            match event {
+                Event::Start(e) if e.local_name().as_ref() == b"row" => {
+                    parse_row_height(&e, &mut row_heights)?;
+                }
+                Event::Start(e) if e.local_name().as_ref() == b"col" => {
+                    parse_column_widths(&e, &mut column_widths)?;
+                }
+                Event::Start(e) if e.local_name().as_ref() == b"mergeCell" => {
+                    if let Some(range_ref) = attr_value(&e, b"ref")? {
+                        merged_cells.push(range_ref);
+                    }
+                }
+                Event::Start(e) if e.local_name().as_ref() == b"conditionalFormatting" => {
+                    // `<conditionalFormatting sqref="...">` always has `<cfRule>`
+                    // children, so it arrives as a Start. Drain the whole block
+                    // (modeled rules + verbatim unmodeled children) in a helper.
+                    let sqref = attr_value(&e, b"sqref")?.unwrap_or_default();
+                    conditional_formatting.push(parse_conditional_formatting(
+                        &mut xml,
+                        styles.as_ref(),
+                        sqref,
+                    )?);
+                }
+                Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == b"autoFilter" => {
+                    // Sheet-level `<autoFilter ref="...">`. A table's own autoFilter
+                    // lives in `tableN.xml`, not here, so this is unambiguous.
+                    if let Some(range_ref) = attr_value(&e, b"ref")? {
+                        auto_filter = Some(range_ref);
+                    }
+                }
+                Event::Start(e) if e.local_name().as_ref() == b"sheetView" => {
+                    in_sheet_view = true;
+                }
+                Event::End(e) if e.local_name().as_ref() == b"sheetView" => {
+                    in_sheet_view = false;
+                }
+                Event::Start(e) | Event::Empty(e)
+                    if in_sheet_view && e.local_name().as_ref() == b"pane" =>
                 {
-                    cells.insert(cell.reference().to_string(), cell);
+                    if is_frozen_pane(&e)? {
+                        freeze_panes =
+                            normalize_freeze_panes(attr_value(&e, b"topLeftCell")?.as_deref());
+                    }
                 }
-            }
-            Event::Start(e) if e.local_name().as_ref() == b"row" => {
-                parse_row_height(&e, &mut row_heights)?;
-            }
-            Event::Start(e) if e.local_name().as_ref() == b"col" => {
-                parse_column_widths(&e, &mut column_widths)?;
-            }
-            Event::Start(e) if e.local_name().as_ref() == b"mergeCell" => {
-                if let Some(range_ref) = attr_value(&e, b"ref")? {
-                    merged_cells.push(range_ref);
+                Event::Empty(e) if e.local_name().as_ref() == b"row" => {
+                    parse_row_height(&e, &mut row_heights)?;
                 }
-            }
-            Event::Start(e) if e.local_name().as_ref() == b"conditionalFormatting" => {
-                // `<conditionalFormatting sqref="...">` always has `<cfRule>`
-                // children, so it arrives as a Start. Drain the whole block
-                // (modeled rules + verbatim unmodeled children) in a helper.
-                let sqref = attr_value(&e, b"sqref")?.unwrap_or_default();
-                conditional_formatting.push(parse_conditional_formatting(
-                    &mut xml,
-                    styles.as_ref(),
-                    sqref,
-                )?);
-            }
-            Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == b"autoFilter" => {
-                // Sheet-level `<autoFilter ref="...">`. A table's own autoFilter
-                // lives in `tableN.xml`, not here, so this is unambiguous.
-                if let Some(range_ref) = attr_value(&e, b"ref")? {
-                    auto_filter = Some(range_ref);
+                Event::Empty(e) if e.local_name().as_ref() == b"col" => {
+                    parse_column_widths(&e, &mut column_widths)?;
                 }
-            }
-            Event::Start(e) if e.local_name().as_ref() == b"sheetView" => {
-                in_sheet_view = true;
-            }
-            Event::End(e) if e.local_name().as_ref() == b"sheetView" => {
-                in_sheet_view = false;
-            }
-            Event::Start(e) if in_sheet_view && e.local_name().as_ref() == b"pane" => {
-                if is_frozen_pane(&e)? {
-                    freeze_panes =
-                        normalize_freeze_panes(attr_value(&e, b"topLeftCell")?.as_deref());
+                Event::Empty(e) if e.local_name().as_ref() == b"mergeCell" => {
+                    if let Some(range_ref) = attr_value(&e, b"ref")? {
+                        merged_cells.push(range_ref);
+                    }
                 }
-            }
-            Event::Empty(e) if in_sheet_view && e.local_name().as_ref() == b"pane" => {
-                if is_frozen_pane(&e)? {
-                    freeze_panes =
-                        normalize_freeze_panes(attr_value(&e, b"topLeftCell")?.as_deref());
+                Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == b"hyperlink" => {
+                    // `<hyperlink ref=".." r:id=".." location=".." tooltip=".."
+                    // display=".."/>`. The qualified `r:id` is keyed as `r:id`
+                    // (attr_value matches the full key, not the local name).
+                    if let Some(reference) = attr_value(&e, b"ref")? {
+                        raw_hyperlinks.push(RawHyperlink {
+                            reference,
+                            r_id: attr_value(&e, b"r:id")?,
+                            location: attr_value(&e, b"location")?,
+                            tooltip: attr_value(&e, b"tooltip")?,
+                            display: attr_value(&e, b"display")?,
+                        });
+                    }
                 }
+                Event::Eof => break,
+                _ => {}
             }
-            Event::Start(e) if e.local_name().as_ref() == b"v" => {
-                decoder.start_value();
-            }
-            Event::Start(e) if e.local_name().as_ref() == b"f" => {
-                decoder.start_formula();
-            }
-            Event::Start(e) if decoder.in_inline_str() && e.local_name().as_ref() == b"is" => {
-                decoder.start_inline_str();
-            }
-            Event::Start(e) if decoder.in_inline_str() && e.local_name().as_ref() == b"t" => {
-                decoder.start_inline_text();
-            }
-            Event::Empty(e) if decoder.in_inline_str() && e.local_name().as_ref() == b"t" => {
-                decoder.end_inline_text();
-            }
-            Event::Empty(e) if e.local_name().as_ref() == b"row" => {
-                parse_row_height(&e, &mut row_heights)?;
-            }
-            Event::Empty(e) if e.local_name().as_ref() == b"col" => {
-                parse_column_widths(&e, &mut column_widths)?;
-            }
-            Event::Empty(e) if e.local_name().as_ref() == b"mergeCell" => {
-                if let Some(range_ref) = attr_value(&e, b"ref")? {
-                    merged_cells.push(range_ref);
-                }
-            }
-            Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == b"hyperlink" => {
-                // `<hyperlink ref=".." r:id=".." location=".." tooltip=".."
-                // display=".."/>`. The qualified `r:id` is keyed as `r:id`
-                // (attr_value matches the full key, not the local name).
-                if let Some(reference) = attr_value(&e, b"ref")? {
-                    raw_hyperlinks.push(RawHyperlink {
-                        reference,
-                        r_id: attr_value(&e, b"r:id")?,
-                        location: attr_value(&e, b"location")?,
-                        tooltip: attr_value(&e, b"tooltip")?,
-                        display: attr_value(&e, b"display")?,
-                    });
-                }
-            }
-            Event::Text(t) if decoder.in_value() => {
-                decoder.push_value_text(&t.unescape()?);
-            }
-            Event::Text(t) if decoder.in_formula() => {
-                decoder.push_formula_text(&t.unescape()?);
-            }
-            Event::Text(t) if decoder.in_inline_text() => {
-                decoder.push_inline_text(&t.unescape()?);
-            }
-            Event::End(e) if e.local_name().as_ref() == b"v" => {
-                decoder.end_value(&styles);
-            }
-            Event::End(e) if e.local_name().as_ref() == b"f" => {
-                decoder.end_formula();
-            }
-            Event::End(e) if e.local_name().as_ref() == b"t" => {
-                decoder.end_inline_text();
-            }
-            Event::End(e) if e.local_name().as_ref() == b"is" => {
-                decoder.end_inline_str();
-            }
-            Event::End(e) if e.local_name().as_ref() == b"c" => {
-                if let Some(cell) = decoder.finish_cell(styles.clone()) {
-                    cells.insert(cell.reference().to_string(), cell);
-                }
-            }
-            Event::Eof => break,
-            _ => {}
         }
 
         buf.clear();
@@ -1868,6 +1823,14 @@ struct CellBuilder {
     formula_text: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CellEvent {
+    /// Event is not part of `<c>` decoding; caller handles worksheet-level tags.
+    Ignored,
+    /// Event was handled by the cell decoder (including delivering any finished cell).
+    Consumed,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct CellDecoder {
     shared_strings: Arc<Vec<String>>,
@@ -1882,16 +1845,7 @@ pub(crate) struct CellDecoder {
 
 impl CellDecoder {
     pub(crate) fn new(shared_strings: &[String]) -> Self {
-        Self {
-            shared_strings: Arc::new(shared_strings.to_vec()),
-            value_text: String::new(),
-            inline_text: String::new(),
-            in_value: false,
-            in_formula: false,
-            in_inline_str: false,
-            in_inline_text: false,
-            current: None,
-        }
+        Self::new_arc(Arc::new(shared_strings.to_vec()))
     }
 
     pub(crate) fn new_arc(shared_strings: Arc<Vec<String>>) -> Self {
@@ -1907,7 +1861,102 @@ impl CellDecoder {
         }
     }
 
-    pub(crate) fn start_cell(&mut self, cell_start: &BytesStart<'_>) -> Result<(), OxlsxError> {
+    /// Process one XML event through the shared cell state machine used by both
+    /// eager (`parse_sheet`) and streaming (`RowIter`) worksheet parsers.
+    ///
+    /// Any finished cell (`<c ...>...</c>` or a styled self-closing `<c ... s="N"/>`)
+    /// is delivered to `on_cell` without boxing or copying large enum variants.
+    pub(crate) fn handle_event(
+        &mut self,
+        event: &Event<'_>,
+        styles: &Arc<StyleSheet>,
+        mut on_cell: impl FnMut(Cell),
+    ) -> Result<CellEvent, OxlsxError> {
+        if self.current.is_none() {
+            return match event {
+                Event::Start(e) if e.local_name().as_ref() == b"c" => {
+                    self.start_cell(e)?;
+                    Ok(CellEvent::Consumed)
+                }
+                Event::Empty(e) if e.local_name().as_ref() == b"c" => {
+                    self.start_cell(e)?;
+                    if let Some(cell) = self.finish_cell(Arc::clone(styles))
+                        && cell.style_id() != StyleId::default()
+                    {
+                        on_cell(cell);
+                    }
+                    Ok(CellEvent::Consumed)
+                }
+                _ => Ok(CellEvent::Ignored),
+            };
+        }
+
+        match event {
+            Event::Start(e) => match e.local_name().as_ref() {
+                b"v" => {
+                    self.start_value();
+                    Ok(CellEvent::Consumed)
+                }
+                b"f" => {
+                    self.start_formula();
+                    Ok(CellEvent::Consumed)
+                }
+                b"is" if self.in_inline_str => {
+                    self.start_inline_str();
+                    Ok(CellEvent::Consumed)
+                }
+                b"t" if self.in_inline_str => {
+                    self.start_inline_text();
+                    Ok(CellEvent::Consumed)
+                }
+                _ => Ok(CellEvent::Ignored),
+            },
+            Event::Empty(e) if self.in_inline_str && e.local_name().as_ref() == b"t" => {
+                self.end_inline_text();
+                Ok(CellEvent::Consumed)
+            }
+            Event::Text(t) if self.in_value => {
+                self.push_value_text(&t.unescape()?);
+                Ok(CellEvent::Consumed)
+            }
+            Event::Text(t) if self.in_formula => {
+                self.push_formula_text(&t.unescape()?);
+                Ok(CellEvent::Consumed)
+            }
+            Event::Text(t) if self.in_inline_text => {
+                self.push_inline_text(&t.unescape()?);
+                Ok(CellEvent::Consumed)
+            }
+            Event::End(e) => match e.local_name().as_ref() {
+                b"v" => {
+                    self.end_value(styles);
+                    Ok(CellEvent::Consumed)
+                }
+                b"f" => {
+                    self.end_formula();
+                    Ok(CellEvent::Consumed)
+                }
+                b"t" => {
+                    self.end_inline_text();
+                    Ok(CellEvent::Consumed)
+                }
+                b"is" => {
+                    self.end_inline_str();
+                    Ok(CellEvent::Consumed)
+                }
+                b"c" => {
+                    if let Some(cell) = self.finish_cell(Arc::clone(styles)) {
+                        on_cell(cell);
+                    }
+                    Ok(CellEvent::Consumed)
+                }
+                _ => Ok(CellEvent::Ignored),
+            },
+            _ => Ok(CellEvent::Ignored),
+        }
+    }
+
+    fn start_cell(&mut self, cell_start: &BytesStart<'_>) -> Result<(), OxlsxError> {
         let reference = attr_value(cell_start, b"r")?.unwrap_or_default();
         let style_id = attr_value(cell_start, b"s")?
             .and_then(|s| s.parse::<usize>().ok())
@@ -1922,24 +1971,26 @@ impl CellDecoder {
             value: Value::Empty,
             formula_text: String::new(),
         });
+        self.in_value = false;
+        self.in_formula = false;
         self.in_inline_str = cell_type == "inlineStr";
         self.in_inline_text = false;
 
         Ok(())
     }
 
-    pub(crate) fn start_value(&mut self) {
+    fn start_value(&mut self) {
         self.in_value = true;
         self.value_text.clear();
     }
 
-    pub(crate) fn push_value_text(&mut self, text: &str) {
+    fn push_value_text(&mut self, text: &str) {
         if self.in_value {
             self.value_text.push_str(text);
         }
     }
 
-    pub(crate) fn end_value(&mut self, styles: &StyleSheet) {
+    fn end_value(&mut self, styles: &StyleSheet) {
         self.in_value = false;
 
         if let Some(builder) = self.current.as_mut() {
@@ -1972,20 +2023,20 @@ impl CellDecoder {
         }
     }
 
-    pub(crate) fn start_inline_str(&mut self) {
+    fn start_inline_str(&mut self) {
         if self.in_inline_str {
             self.inline_text.clear();
         }
     }
 
-    pub(crate) fn start_formula(&mut self) {
+    fn start_formula(&mut self) {
         if let Some(builder) = self.current.as_mut() {
             builder.formula_text.clear();
             self.in_formula = true;
         }
     }
 
-    pub(crate) fn push_formula_text(&mut self, text: &str) {
+    fn push_formula_text(&mut self, text: &str) {
         if self.in_formula
             && let Some(builder) = self.current.as_mut()
         {
@@ -1993,7 +2044,7 @@ impl CellDecoder {
         }
     }
 
-    pub(crate) fn end_formula(&mut self) {
+    fn end_formula(&mut self) {
         self.in_formula = false;
         if let Some(builder) = self.current.as_mut() {
             let trimmed = builder.formula_text.trim();
@@ -2008,29 +2059,30 @@ impl CellDecoder {
         }
     }
 
-    pub(crate) fn start_inline_text(&mut self) {
+    fn start_inline_text(&mut self) {
         if self.in_inline_str {
             self.in_inline_text = true;
         }
     }
 
-    pub(crate) fn push_inline_text(&mut self, text: &str) {
+    fn push_inline_text(&mut self, text: &str) {
         if self.in_inline_text {
             self.inline_text.push_str(text);
         }
     }
 
-    pub(crate) fn end_inline_text(&mut self) {
+    fn end_inline_text(&mut self) {
         self.in_inline_text = false;
     }
 
-    pub(crate) fn end_inline_str(&mut self) {
+    fn end_inline_str(&mut self) {
         if let Some(builder) = self.current.as_mut() {
             builder.value = Value::String(mem::take(&mut self.inline_text));
         }
     }
 
-    pub(crate) fn finish_cell(&mut self, styles: Arc<StyleSheet>) -> Option<Cell> {
+    fn finish_cell(&mut self, styles: Arc<StyleSheet>) -> Option<Cell> {
+        self.in_value = false;
         self.in_inline_str = false;
         self.in_inline_text = false;
         self.in_formula = false;
@@ -2046,22 +2098,6 @@ impl CellDecoder {
             builder.style_id,
             styles,
         ))
-    }
-
-    pub(crate) fn in_value(&self) -> bool {
-        self.in_value
-    }
-
-    pub(crate) fn in_inline_str(&self) -> bool {
-        self.in_inline_str
-    }
-
-    pub(crate) fn in_formula(&self) -> bool {
-        self.in_formula
-    }
-
-    pub(crate) fn in_inline_text(&self) -> bool {
-        self.in_inline_text
     }
 }
 
@@ -2693,6 +2729,54 @@ mod tests {
         assert_eq!(cell.reference(), "A1");
         assert_eq!(cell.style_id(), StyleId(0));
         assert_eq!(cell.value(), &Value::String("Hola".to_string()));
+    }
+
+    #[test]
+    fn cell_decoder_handle_event_decodes_formula_styled_blank_and_whitespace() {
+        use super::{CellEvent, worksheet_xml_reader};
+
+        let shared_strings = [" 001 ".to_string()];
+        let styles = Arc::new(StyleSheet::default());
+        let xml = r#"<row r="1">
+            <c r="A1" s="1"><f>1+1</f><v>99</v></c>
+            <c r="B1" s="1"/>
+            <c r="C1"/>
+            <c r="D1" t="s"><v>0</v></c>
+            <c r="E1" t="inlineStr"><is><t xml:space="preserve">   </t></is></c>
+        </row>"#;
+
+        let mut reader = worksheet_xml_reader(std::io::Cursor::new(xml.as_bytes()));
+        let mut buf = Vec::new();
+        let mut decoder = CellDecoder::new(&shared_strings);
+        let mut decoded = Vec::new();
+
+        loop {
+            let event = reader.read_event_into(&mut buf).unwrap();
+            if decoder
+                .handle_event(&event, &styles, |cell| decoded.push(cell))
+                .unwrap()
+                == CellEvent::Ignored
+                && matches!(event, quick_xml::events::Event::Eof)
+            {
+                break;
+            }
+            buf.clear();
+        }
+
+        assert_eq!(decoded.len(), 4);
+        assert_eq!(decoded[0].reference(), "A1");
+        assert_eq!(decoded[0].value(), &Value::Formula("1+1".into()));
+        assert_eq!(decoded[0].style_id(), StyleId(1));
+
+        assert_eq!(decoded[1].reference(), "B1");
+        assert_eq!(decoded[1].value(), &Value::Empty);
+        assert_eq!(decoded[1].style_id(), StyleId(1));
+
+        assert_eq!(decoded[2].reference(), "D1");
+        assert_eq!(decoded[2].text(), Some(" 001 "));
+
+        assert_eq!(decoded[3].reference(), "E1");
+        assert_eq!(decoded[3].text(), Some("   "));
     }
 
     // ---- Bulk-write shift engine (Slice 1) ----
