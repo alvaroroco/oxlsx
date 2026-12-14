@@ -228,8 +228,14 @@ fn main() -> Result<(), oxlsx::OxlsxError> {
 ### Streaming reads (Rust)
 
 Like `Workbook::open()`, both `rows()` and `try_rows()` return formula text as
-`Value::Formula` without a leading `=`. They do not evaluate formulas or
-replace them with cached results.
+`Value::Formula` without a leading `=`. To read cached formula results instead
+of formula expressions, open with `OpenOptions::new().data_only(true)` via
+`Workbook::open_with_options()` or `Workbook::open_readonly_with_options()` (or
+`oxlsx.load_workbook(path, data_only=True)` in Python). Shared formulas
+(`t="shared"`) expand to per-cell formulas in formula mode; unsupported array and
+data-table formulas fail explicitly with `OxlsxError::UnsupportedFormula`
+(`NotImplementedError` in Python) in formula mode while still exposing cached
+values in `data_only` mode.
 
 Use `try_rows()` when a partial import is not acceptable. Missing worksheet
 parts and errors reading initial metadata fail at `open_readonly()`. A sheet
@@ -276,6 +282,10 @@ workbook `codeName`, relationship, and macro-enabled content type) by opening wi
 strips VBA parts and downgrades the workbook content type to standard `.xlsx`,
 matching `openpyxl.load_workbook`.
 
+Like `openpyxl`, `oxlsx` does not evaluate formulas or re-emit cached `<v>` results
+on save: it strips stale `xl/calcChain.xml` parts and content-type overrides and
+emits `<calcPr fullCalcOnLoad="1"/>` so Excel recalculates cleanly on open.
+
 ```rust
 use oxlsx::{Color, Fill, Font, Workbook};
 
@@ -306,6 +316,7 @@ fn main() -> Result<(), oxlsx::OxlsxError> {
 |-------------------|--------------|
 | `load_workbook("f.xlsx")` | `Workbook::open("f.xlsx")` |
 | `load_workbook("f.xlsm", keep_vba=True)` | `Workbook::open_with_options("f.xlsm", OpenOptions::new().keep_vba(true))` |
+| `load_workbook("f.xlsx", data_only=True)` | `Workbook::open_with_options("f.xlsx", OpenOptions::new().data_only(true))` |
 | `Workbook()` | `Workbook::new()` |
 | `wb.worksheets` | `wb.worksheets()` |
 | `wb.sheetnames` | `wb.sheetnames()` |

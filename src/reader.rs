@@ -1183,6 +1183,9 @@ pub struct OpenOptions {
     /// `workbookPr/@codeName`, and macro-enabled content types on save.
     /// Defaults to `false`, mirroring `openpyxl.load_workbook(..., keep_vba=False)`.
     pub keep_vba: bool,
+    /// Read cached `<v>` values from formula cells instead of formula expressions.
+    /// Defaults to `false`, mirroring `openpyxl.load_workbook(..., data_only=False)`.
+    pub data_only: bool,
 }
 
 impl OpenOptions {
@@ -1192,6 +1195,11 @@ impl OpenOptions {
 
     pub fn keep_vba(mut self, keep_vba: bool) -> Self {
         self.keep_vba = keep_vba;
+        self
+    }
+
+    pub fn data_only(mut self, data_only: bool) -> Self {
+        self.data_only = data_only;
         self
     }
 }
@@ -1205,9 +1213,11 @@ pub struct Workbook {
     pub(crate) original_sheet_rels: Vec<Vec<SheetRelEntry>>,
     pub(crate) extra_defined_names: Vec<String>,
     pub(crate) keep_vba: bool,
+    pub(crate) data_only: bool,
     pub(crate) vba_project_target: Option<String>,
     pub(crate) workbook_code_name: Option<String>,
     pub(crate) source_has_vba: bool,
+    pub(crate) source_has_calc_chain: bool,
     defined_names: crate::DefinedNames,
 }
 
@@ -1221,9 +1231,11 @@ impl Workbook {
             original_sheet_rels: vec![Vec::new()],
             extra_defined_names: Vec::new(),
             keep_vba: false,
+            data_only: false,
             vba_project_target: None,
             workbook_code_name: None,
             source_has_vba: false,
+            source_has_calc_chain: false,
             defined_names: crate::DefinedNames::default(),
         }
     }
@@ -1319,6 +1331,11 @@ impl Workbook {
                     .name_for_index(idx)
                     .is_some_and(crate::writer::is_vba_part)
             });
+        let source_has_calc_chain = (0..archive.len()).any(|idx| {
+            archive
+                .name_for_index(idx)
+                .is_some_and(crate::writer::is_calc_chain_part)
+        });
 
         let (vba_project_target, workbook_code_name) = if options.keep_vba {
             if let Some(ref target) = vba_project_target {
@@ -1339,8 +1356,12 @@ impl Workbook {
             let sheet_file = archive
                 .by_name(&sheet_ref.zip_path)
                 .map_err(|_| OxlsxError::MissingPart(sheet_ref.zip_path.clone()))?;
-            let (mut ws, raw_hyperlinks) =
-                parse_sheet(BufReader::new(sheet_file), styles.clone(), &shared_strings)?;
+            let (mut ws, raw_hyperlinks) = parse_sheet_with_options(
+                BufReader::new(sheet_file),
+                styles.clone(),
+                &shared_strings,
+                options.data_only,
+            )?;
             ws.name = sheet_ref.name;
             ws.state = sheet.state;
 
@@ -1450,9 +1471,11 @@ impl Workbook {
             original_sheet_rels,
             extra_defined_names,
             keep_vba: options.keep_vba,
+            data_only: options.data_only,
             vba_project_target,
             workbook_code_name,
             source_has_vba,
+            source_has_calc_chain,
             defined_names,
         })
     }
@@ -1461,8 +1484,19 @@ impl Workbook {
         self.keep_vba
     }
 
+    pub fn data_only(&self) -> bool {
+        self.data_only
+    }
+
     pub fn open_readonly<P: AsRef<Path>>(path: P) -> Result<ReadonlyWorkbook, OxlsxError> {
-        crate::readonly::open_readonly(path)
+        crate::readonly::open_readonly_with_options(path, OpenOptions::default())
+    }
+
+    pub fn open_readonly_with_options<P: AsRef<Path>>(
+        path: P,
+        options: OpenOptions,
+    ) -> Result<ReadonlyWorkbook, OxlsxError> {
+        crate::readonly::open_readonly_with_options(path, options)
     }
 
     pub fn worksheets(&self) -> &[Worksheet] {
@@ -1556,15 +1590,25 @@ pub(crate) fn worksheet_xml_reader<R: BufRead>(reader: R) -> Reader<R> {
     xml
 }
 
+#[cfg(test)]
 fn parse_sheet<R: BufRead>(
     reader: R,
     styles: Arc<StyleSheet>,
     shared_strings: &[String],
 ) -> Result<(Worksheet, Vec<RawHyperlink>), OxlsxError> {
+    parse_sheet_with_options(reader, styles, shared_strings, false)
+}
+
+fn parse_sheet_with_options<R: BufRead>(
+    reader: R,
+    styles: Arc<StyleSheet>,
+    shared_strings: &[String],
+    data_only: bool,
+) -> Result<(Worksheet, Vec<RawHyperlink>), OxlsxError> {
     let mut xml = worksheet_xml_reader(reader);
 
     let mut buf = Vec::new();
-    let mut decoder = CellDecoder::new(shared_strings);
+    let mut decoder = CellDecoder::new(shared_strings).with_data_only(data_only);
     let mut cells: HashMap<String, Cell> = HashMap::new();
     let mut merged_cells = Vec::new();
     let mut column_widths = HashMap::new();
@@ -1881,6 +1925,19 @@ fn normalize_print_setting(value: Option<&str>) -> Option<String> {
     Some(absolute_range)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FormulaKind {
+    Normal,
+    Shared(u32),
+}
+
+#[derive(Debug, Clone)]
+struct SharedFormulaMaster {
+    row: u32,
+    col: u32,
+    formula: String,
+}
+
 #[derive(Debug, Clone)]
 struct CellBuilder {
     reference: String,
@@ -1888,6 +1945,7 @@ struct CellBuilder {
     cell_type: String,
     value: Value,
     formula_text: String,
+    formula_kind: FormulaKind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1901,6 +1959,8 @@ pub(crate) enum CellEvent {
 #[derive(Debug, Clone)]
 pub(crate) struct CellDecoder {
     shared_strings: Arc<Vec<String>>,
+    data_only: bool,
+    shared_formulas: HashMap<u32, SharedFormulaMaster>,
     value_text: String,
     inline_text: String,
     in_value: bool,
@@ -1918,6 +1978,8 @@ impl CellDecoder {
     pub(crate) fn new_arc(shared_strings: Arc<Vec<String>>) -> Self {
         Self {
             shared_strings,
+            data_only: false,
+            shared_formulas: HashMap::new(),
             value_text: String::new(),
             inline_text: String::new(),
             in_value: false,
@@ -1926,6 +1988,11 @@ impl CellDecoder {
             in_inline_text: false,
             current: None,
         }
+    }
+
+    pub(crate) fn with_data_only(mut self, data_only: bool) -> Self {
+        self.data_only = data_only;
+        self
     }
 
     /// Process one XML event through the shared cell state machine used by both
@@ -1965,7 +2032,7 @@ impl CellDecoder {
                     Ok(CellEvent::Consumed)
                 }
                 b"f" => {
-                    self.start_formula();
+                    self.start_formula(e)?;
                     Ok(CellEvent::Consumed)
                 }
                 b"is" if self.in_inline_str => {
@@ -1978,6 +2045,15 @@ impl CellDecoder {
                 }
                 _ => Ok(CellEvent::Ignored),
             },
+            Event::Empty(e) if e.local_name().as_ref() == b"f" => {
+                self.empty_formula(e)?;
+                Ok(CellEvent::Consumed)
+            }
+            Event::Empty(e) if e.local_name().as_ref() == b"v" => {
+                self.start_value();
+                self.end_value(styles);
+                Ok(CellEvent::Consumed)
+            }
             Event::Empty(e) if self.in_inline_str && e.local_name().as_ref() == b"t" => {
                 self.end_inline_text();
                 Ok(CellEvent::Consumed)
@@ -2000,7 +2076,7 @@ impl CellDecoder {
                     Ok(CellEvent::Consumed)
                 }
                 b"f" => {
-                    self.end_formula();
+                    self.end_formula()?;
                     Ok(CellEvent::Consumed)
                 }
                 b"t" => {
@@ -2037,6 +2113,7 @@ impl CellDecoder {
             cell_type: cell_type.clone(),
             value: Value::Empty,
             formula_text: String::new(),
+            formula_kind: FormulaKind::Normal,
         });
         self.in_value = false;
         self.in_formula = false;
@@ -2061,7 +2138,7 @@ impl CellDecoder {
         self.in_value = false;
 
         if let Some(builder) = self.current.as_mut() {
-            if matches!(builder.value, Value::Formula(_)) {
+            if !self.data_only && matches!(builder.value, Value::Formula(_)) {
                 return;
             }
 
@@ -2074,6 +2151,20 @@ impl CellDecoder {
                     .map(|s| Value::String(s.to_string()))
                     .unwrap_or(Value::Empty),
                 "b" => Value::Bool(raw == "1"),
+                "str" => {
+                    if self.value_text.is_empty() {
+                        Value::Empty
+                    } else {
+                        Value::String(mem::take(&mut self.value_text))
+                    }
+                }
+                "e" => {
+                    if raw.is_empty() {
+                        Value::Empty
+                    } else {
+                        Value::String(raw.to_string())
+                    }
+                }
                 _ => raw
                     .parse::<f64>()
                     .map(Value::Number)
@@ -2096,11 +2187,30 @@ impl CellDecoder {
         }
     }
 
-    fn start_formula(&mut self) {
+    fn start_formula(&mut self, elem: &BytesStart<'_>) -> Result<(), OxlsxError> {
+        if self.data_only {
+            return Ok(());
+        }
+
+        let kind = parse_formula_kind(elem, self.current.as_ref())?;
         if let Some(builder) = self.current.as_mut() {
             builder.formula_text.clear();
+            builder.formula_kind = kind;
             self.in_formula = true;
         }
+        Ok(())
+    }
+
+    fn empty_formula(&mut self, elem: &BytesStart<'_>) -> Result<(), OxlsxError> {
+        if self.data_only {
+            return Ok(());
+        }
+
+        let kind = parse_formula_kind(elem, self.current.as_ref())?;
+        if let FormulaKind::Shared(si) = kind {
+            self.expand_shared_follower(si)?;
+        }
+        Ok(())
     }
 
     fn push_formula_text(&mut self, text: &str) {
@@ -2111,19 +2221,75 @@ impl CellDecoder {
         }
     }
 
-    fn end_formula(&mut self) {
+    fn end_formula(&mut self) -> Result<(), OxlsxError> {
+        if self.data_only || !self.in_formula {
+            self.in_formula = false;
+            return Ok(());
+        }
+
         self.in_formula = false;
-        if let Some(builder) = self.current.as_mut() {
+        let shared_follower = if let Some(builder) = self.current.as_mut() {
             let trimmed = builder.formula_text.trim();
             if !trimmed.is_empty() {
-                builder.value = if trimmed.len() == builder.formula_text.len() {
-                    Value::Formula(mem::take(&mut builder.formula_text))
+                let formula_text = if trimmed.len() == builder.formula_text.len() {
+                    mem::take(&mut builder.formula_text)
                 } else {
-                    Value::Formula(trimmed.to_string())
+                    trimmed.to_string()
                 };
+                if let FormulaKind::Shared(si) = builder.formula_kind
+                    && let Some((col, row)) = parse_a1(&builder.reference)
+                {
+                    self.shared_formulas.insert(
+                        si,
+                        SharedFormulaMaster {
+                            row,
+                            col,
+                            formula: formula_text.clone(),
+                        },
+                    );
+                }
+                builder.value = Value::Formula(formula_text);
+                builder.formula_text.clear();
+                None
+            } else {
+                builder.formula_text.clear();
+                match builder.formula_kind {
+                    FormulaKind::Shared(si) => Some(si),
+                    FormulaKind::Normal => None,
+                }
             }
-            builder.formula_text.clear();
+        } else {
+            None
+        };
+
+        if let Some(si) = shared_follower {
+            self.expand_shared_follower(si)?;
         }
+        Ok(())
+    }
+
+    fn expand_shared_follower(&mut self, si: u32) -> Result<(), OxlsxError> {
+        let Some(builder) = self.current.as_mut() else {
+            return Ok(());
+        };
+        let Some(master) = self.shared_formulas.get(&si) else {
+            return Err(OxlsxError::UnsupportedFormula {
+                cell: builder.reference.clone(),
+                kind: "shared".to_string(),
+            });
+        };
+        let Some((col, row)) = parse_a1(&builder.reference) else {
+            return Err(OxlsxError::UnsupportedFormula {
+                cell: builder.reference.clone(),
+                kind: "shared".to_string(),
+            });
+        };
+        let row_delta = i64::from(row) - i64::from(master.row);
+        let col_delta = i64::from(col) - i64::from(master.col);
+        let translated =
+            crate::formula::translate_shared_formula(&master.formula, row_delta, col_delta);
+        builder.value = Value::Formula(translated);
+        Ok(())
     }
 
     fn start_inline_text(&mut self) {
@@ -2165,6 +2331,30 @@ impl CellDecoder {
             builder.style_id,
             styles,
         ))
+    }
+}
+
+fn parse_formula_kind(
+    elem: &BytesStart<'_>,
+    current: Option<&CellBuilder>,
+) -> Result<FormulaKind, OxlsxError> {
+    let formula_type = attr_value(elem, b"t")?;
+    match formula_type.as_deref() {
+        None | Some("normal") => Ok(FormulaKind::Normal),
+        Some("shared") => {
+            let si = attr_value(elem, b"si")?.and_then(|s| s.parse::<u32>().ok());
+            match si {
+                Some(si) => Ok(FormulaKind::Shared(si)),
+                None => Err(OxlsxError::UnsupportedFormula {
+                    cell: current.map(|b| b.reference.clone()).unwrap_or_default(),
+                    kind: "shared".to_string(),
+                }),
+            }
+        }
+        Some(other) => Err(OxlsxError::UnsupportedFormula {
+            cell: current.map(|b| b.reference.clone()).unwrap_or_default(),
+            kind: other.to_string(),
+        }),
     }
 }
 
@@ -2588,9 +2778,11 @@ mod tests {
             extra_defined_names: Vec::new(),
             defined_names: crate::DefinedNames::default(),
             keep_vba: false,
+            data_only: false,
             vba_project_target: None,
             workbook_code_name: None,
             source_has_vba: false,
+            source_has_calc_chain: false,
         };
 
         assert_eq!(wb.sheet(0).unwrap().title(), "Empleados");

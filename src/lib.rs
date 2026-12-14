@@ -3,6 +3,7 @@ pub mod conditional_formatting;
 pub(crate) mod coords;
 pub(crate) mod defined_names;
 pub mod error;
+pub(crate) mod formula;
 pub mod hyperlink;
 #[cfg(any(feature = "python", feature = "extension-module"))]
 pub mod python;

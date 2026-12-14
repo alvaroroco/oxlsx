@@ -149,6 +149,7 @@ pub(super) fn write_workbook_xml(
         wb.defined_names(),
         &wb.extra_defined_names,
     )?;
+    write_empty(&mut xml, "calcPr", &[("fullCalcOnLoad", "1")])?;
     write_end(&mut xml, "workbook")?;
     write_zip_entry(zip, options, "xl/workbook.xml", xml.into_inner())
 }

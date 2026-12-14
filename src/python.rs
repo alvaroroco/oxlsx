@@ -40,10 +40,13 @@ fn oxlsx(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
 }
 
 #[pyfunction]
-#[pyo3(signature = (path, keep_vba = false))]
-fn load_workbook(path: &str, keep_vba: bool) -> PyResult<PyWorkbook> {
-    let inner = Workbook::open_with_options(path, OpenOptions::new().keep_vba(keep_vba))
-        .map_err(map_oxlsx_error)?;
+#[pyo3(signature = (path, keep_vba = false, data_only = false))]
+fn load_workbook(path: &str, keep_vba: bool, data_only: bool) -> PyResult<PyWorkbook> {
+    let inner = Workbook::open_with_options(
+        path,
+        OpenOptions::new().keep_vba(keep_vba).data_only(data_only),
+    )
+    .map_err(map_oxlsx_error)?;
     Ok(PyWorkbook::from_workbook(inner))
 }
 
@@ -2007,7 +2010,7 @@ fn map_oxlsx_error(err: OxlsxError) -> PyErr {
         OxlsxError::DuplicateTableName(_) | OxlsxError::TableIntersection(_) => {
             pyo3::exceptions::PyValueError::new_err(err.to_string())
         }
-        OxlsxError::UnsupportedTranslate => {
+        OxlsxError::UnsupportedTranslate | OxlsxError::UnsupportedFormula { .. } => {
             pyo3::exceptions::PyNotImplementedError::new_err(err.to_string())
         }
         OxlsxError::WriterFailed | OxlsxError::WriterAlreadySaved { .. } => {

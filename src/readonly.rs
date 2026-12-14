@@ -2,7 +2,7 @@ use crate::coords::{column_index, column_name};
 use crate::reader::{CellDecoder, CellEvent, worksheet_xml_reader};
 use crate::workbook_rels::parse_sheet_refs;
 use crate::xml::attr_value;
-use crate::{Cell, OxlsxError, SharedStrings, StyleSheet};
+use crate::{Cell, OpenOptions, OxlsxError, SharedStrings, StyleSheet};
 use flate2::CrcReader;
 use flate2::read::DeflateDecoder;
 use quick_xml::Reader;
@@ -37,9 +37,14 @@ pub struct ReadonlyWorkbook {
     shared_strings: Arc<Vec<String>>,
     sheet_metas: Vec<SheetMeta>,
     active_index: usize,
+    data_only: bool,
 }
 
 impl ReadonlyWorkbook {
+    pub fn data_only(&self) -> bool {
+        self.data_only
+    }
+
     pub fn sheet(&self, index: usize) -> Option<ReadonlyWorksheet<'_>> {
         self.sheet_metas.get(index)?;
         Some(ReadonlyWorksheet {
@@ -172,6 +177,7 @@ impl<'a> ReadonlyWorksheet<'a> {
             Arc::clone(&self.workbook.styles),
             sheet.dimension_cols,
             sheet.name.clone(),
+            self.workbook.data_only,
         )
     }
 }
@@ -204,11 +210,12 @@ impl<R: BufRead> RowIter<R> {
         styles: Arc<StyleSheet>,
         dimension_cols: Option<usize>,
         sheet_name: String,
+        data_only: bool,
     ) -> Self {
         let xml = worksheet_xml_reader(reader);
         Self {
             xml,
-            decoder: CellDecoder::new_arc(shared_strings),
+            decoder: CellDecoder::new_arc(shared_strings).with_data_only(data_only),
             styles,
             dimension_cols,
             buf: Vec::new(),
@@ -331,6 +338,9 @@ fn sheet_error(name: &str, err: OxlsxError) -> OxlsxError {
         OxlsxError::Io(source) | OxlsxError::Zip(ZipError::Io(source)) => OxlsxError::Io(
             io::Error::new(source.kind(), format!("worksheet {name:?}: {source}")),
         ),
+        OxlsxError::UnsupportedFormula { cell, kind } => {
+            OxlsxError::UnsupportedFormula { cell, kind }
+        }
         OxlsxError::InvalidFormat(detail) => {
             OxlsxError::InvalidFormat(format!("worksheet {name:?}: {detail}"))
         }
@@ -353,11 +363,20 @@ pub(crate) fn streaming_rows_from_xml<R: BufRead>(
         styles,
         dimension_cols,
         "Sheet1".into(),
+        false,
     )
 }
 
+#[cfg(test)]
 pub(crate) fn open_readonly<P: AsRef<std::path::Path>>(
     path: P,
+) -> Result<ReadonlyWorkbook, OxlsxError> {
+    open_readonly_with_options(path, OpenOptions::default())
+}
+
+pub(crate) fn open_readonly_with_options<P: AsRef<std::path::Path>>(
+    path: P,
+    options: OpenOptions,
 ) -> Result<ReadonlyWorkbook, OxlsxError> {
     let file = File::open(path)?;
     let mut archive = ZipArchive::new(file).map_err(|err| match err {
@@ -444,6 +463,7 @@ pub(crate) fn open_readonly<P: AsRef<std::path::Path>>(
         shared_strings: Arc::new(shared_strings),
         sheet_metas,
         active_index,
+        data_only: options.data_only,
     })
 }
 

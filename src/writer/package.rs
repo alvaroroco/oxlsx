@@ -19,6 +19,10 @@ pub(crate) fn is_vba_part(name: &str) -> bool {
     lower.starts_with("xl/vba") || lower == "xl/_rels/vbaproject.bin.rels"
 }
 
+pub(crate) fn is_calc_chain_part(name: &str) -> bool {
+    name.eq_ignore_ascii_case("xl/calcchain.xml")
+}
+
 pub(super) fn commit_atomic(
     path: &Path,
     write_temp: impl FnOnce(&Path) -> Result<File, OxlsxError>,
@@ -250,6 +254,12 @@ fn is_writer_owned_entry(
         return true;
     }
 
+    // Stale calculation chains trigger Excel repair dialogs once sheets or
+    // formulas are re-emitted; mirror openpyxl by always omitting them.
+    if is_calc_chain_part(name) {
+        return true;
+    }
+
     if name == "xl/workbook.xml"
         || name == "xl/_rels/workbook.xml.rels"
         || name == "xl/styles.xml"
@@ -413,9 +423,7 @@ pub(super) fn write_content_types_from_source(
         .by_name("[Content_Types].xml")?
         .read_to_string(&mut xml)?;
 
-    if !keep_vba {
-        xml = strip_vba_content_types(&xml)?;
-    }
+    xml = strip_package_content_types(&xml, !keep_vba)?;
 
     // FIX 1: Strip ALL existing `/xl/tables/tableN.xml` overrides before appending
     // the writer-owned ones. The writer owns all table parts (see `is_writer_owned_entry`),
@@ -480,8 +488,11 @@ pub(super) fn write_content_types_from_source(
     write_zip_entry(zip, options, "[Content_Types].xml", xml.into_bytes())
 }
 
-fn strip_vba_content_types(xml: &str) -> Result<String, OxlsxError> {
-    if !xml.contains("macroEnabled") && !xml.contains("vbaProject") && !xml.contains("vbaData") {
+fn strip_package_content_types(xml: &str, strip_vba: bool) -> Result<String, OxlsxError> {
+    let has_vba = strip_vba
+        && (xml.contains("macroEnabled") || xml.contains("vbaProject") || xml.contains("vbaData"));
+    let has_calc_chain = xml.contains("calcChain") || xml.contains("calcchain");
+    if !has_vba && !has_calc_chain {
         return Ok(xml.to_string());
     }
 
@@ -495,15 +506,21 @@ fn strip_vba_content_types(xml: &str) -> Result<String, OxlsxError> {
             Event::Start(e) => {
                 if skipping_depth > 0 {
                     skipping_depth += 1;
-                } else if should_drop_vba_content_type(&e)? {
+                } else if should_drop_content_type(&e, strip_vba)? {
                     skipping_depth = 1;
-                } else {
+                } else if strip_vba {
                     writer.write_event(Event::Start(downgrade_macro_workbook_type(&e)?))?;
+                } else {
+                    writer.write_event(Event::Start(e))?;
                 }
             }
             Event::Empty(e) => {
-                if skipping_depth == 0 && !should_drop_vba_content_type(&e)? {
-                    writer.write_event(Event::Empty(downgrade_macro_workbook_type(&e)?))?;
+                if skipping_depth == 0 && !should_drop_content_type(&e, strip_vba)? {
+                    if strip_vba {
+                        writer.write_event(Event::Empty(downgrade_macro_workbook_type(&e)?))?;
+                    } else {
+                        writer.write_event(Event::Empty(e))?;
+                    }
                 }
             }
             Event::End(e) => {
@@ -527,7 +544,7 @@ fn strip_vba_content_types(xml: &str) -> Result<String, OxlsxError> {
         .map_err(|err| OxlsxError::InvalidFormat(format!("invalid UTF-8 in content types: {err}")))
 }
 
-fn should_drop_vba_content_type(elem: &BytesStart<'_>) -> Result<bool, OxlsxError> {
+fn should_drop_content_type(elem: &BytesStart<'_>, strip_vba: bool) -> Result<bool, OxlsxError> {
     let name = elem.local_name();
     if name.as_ref() != b"Default" && name.as_ref() != b"Override" {
         return Ok(false);
@@ -535,13 +552,21 @@ fn should_drop_vba_content_type(elem: &BytesStart<'_>) -> Result<bool, OxlsxErro
     for attr in elem.attributes().with_checks(false) {
         let attr = attr.map_err(|err| OxlsxError::Xml(err.into()))?;
         let value = attr.unescape_value()?;
-        if attr.key.as_ref() == b"ContentType"
-            && (value.contains("vbaProject") || value.contains("vbaData"))
-        {
+        if attr.key.as_ref() == b"ContentType" && value.contains("calcChain") {
             return Ok(true);
         }
-        if attr.key.as_ref() == b"PartName" && is_vba_part(value.trim_start_matches('/')) {
+        if attr.key.as_ref() == b"PartName" && is_calc_chain_part(value.trim_start_matches('/')) {
             return Ok(true);
+        }
+        if strip_vba {
+            if attr.key.as_ref() == b"ContentType"
+                && (value.contains("vbaProject") || value.contains("vbaData"))
+            {
+                return Ok(true);
+            }
+            if attr.key.as_ref() == b"PartName" && is_vba_part(value.trim_start_matches('/')) {
+                return Ok(true);
+            }
         }
     }
     Ok(false)

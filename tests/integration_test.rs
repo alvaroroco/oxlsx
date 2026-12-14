@@ -4427,3 +4427,343 @@ fn xlsm_keep_vba_fails_explicitly_when_vba_part_missing() {
         "expected MissingPart for vbaProject.bin, got: {err:?}"
     );
 }
+
+// ── Issue #87 (#47 sub-slice 3): Advanced formula behavior ────────────────────
+
+fn make_formula_fixture(
+    sheet_xml: &str,
+    with_calc_chain: bool,
+) -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base.xlsx");
+    let mut wb = Workbook::new();
+    let ws = wb.active_mut().unwrap();
+    // Create a date-formatted cell so style id 1 is a date format in styles.xml.
+    ws.set_cell("A7", NaiveDate::from_ymd_opt(2025, 1, 21).unwrap());
+    wb.save(&base).unwrap();
+
+    let out = dir.path().join("formulas.xlsx");
+    let src_file = std::fs::File::open(&base).unwrap();
+    let mut src = zip::ZipArchive::new(src_file).unwrap();
+    let dst_file = std::fs::File::create(&out).unwrap();
+    let mut dst = zip::ZipWriter::new(dst_file);
+    let opts = zip::write::SimpleFileOptions::default();
+
+    for i in 0..src.len() {
+        let mut entry = src.by_index(i).unwrap();
+        let name = entry.name().to_string();
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut entry, &mut bytes).unwrap();
+        let replaced = match name.as_str() {
+            "xl/worksheets/sheet1.xml" => sheet_xml.as_bytes().to_vec(),
+            "[Content_Types].xml" if with_calc_chain => {
+                let xml = String::from_utf8(bytes).unwrap().replace(
+                    "</Types>",
+                    r#"<Override PartName="/xl/calcChain.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml"/></Types>"#,
+                );
+                xml.into_bytes()
+            }
+            "xl/_rels/workbook.xml.rels" if with_calc_chain => {
+                let xml = String::from_utf8(bytes).unwrap().replace(
+                    "</Relationships>",
+                    r#"<Relationship Id="rId99" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/calcChain" Target="calcChain.xml"/></Relationships>"#,
+                );
+                xml.into_bytes()
+            }
+            _ => bytes,
+        };
+        dst.start_file(&name, opts).unwrap();
+        std::io::Write::write_all(&mut dst, &replaced).unwrap();
+    }
+
+    if with_calc_chain {
+        dst.start_file("xl/calcChain.xml", opts).unwrap();
+        std::io::Write::write_all(
+            &mut dst,
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><calcChain xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><c r="A1" i="1"/></calcChain>"#,
+        )
+        .unwrap();
+    }
+    dst.finish().unwrap();
+    (dir, out)
+}
+
+#[test]
+fn data_only_reads_cached_formula_values_across_types_in_eager_and_readonly() {
+    let sheet_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="A1"><f>1+2</f><v>3</v></c></row>
+    <row r="2"><c r="A2" t="str"><f>"hi"&amp;"!"</f><v>hi!</v></c></row>
+    <row r="3"><c r="A3" t="str"><f>" a "</f><v> a </v></c></row>
+    <row r="4"><c r="A4" t="b"><f>1=1</f><v>1</v></c></row>
+    <row r="5"><c r="A5" t="e"><f>1/0</f><v>#DIV/0!</v></c></row>
+    <row r="6"><c r="A6" t="e"><v>#N/A</v></c></row>
+    <row r="7"><c r="A7" s="1"><f>DATE(2025,1,21)</f><v>45678</v></c></row>
+    <row r="8"><c r="A8"><f>SUM(A1:A2)</f></c></row>
+    <row r="9"><c r="A9" t="str"><f>""</f><v></v></c></row>
+    <row r="10"><c r="A10" t="str"><v> literal </v></c></row>
+  </sheetData>
+</worksheet>"#;
+    let (_dir, path) = make_formula_fixture(sheet_xml, false);
+
+    // Formula mode (default, data_only = false): eager + readonly
+    let wb = Workbook::open(&path).unwrap();
+    assert!(!wb.data_only());
+    let ws = wb.active().unwrap();
+    assert_eq!(
+        ws.cell("A1").unwrap().value(),
+        &Value::Formula("1+2".into())
+    );
+    assert_eq!(
+        ws.cell("A2").unwrap().value(),
+        &Value::Formula("\"hi\"&\"!\"".into())
+    );
+    assert_eq!(
+        ws.cell("A5").unwrap().value(),
+        &Value::Formula("1/0".into())
+    );
+    assert_eq!(
+        ws.cell("A6").unwrap().value(),
+        &Value::String("#N/A".into())
+    );
+    assert_eq!(
+        ws.cell("A7").unwrap().value(),
+        &Value::Formula("DATE(2025,1,21)".into())
+    );
+    assert_eq!(
+        ws.cell("A8").unwrap().value(),
+        &Value::Formula("SUM(A1:A2)".into())
+    );
+    assert_eq!(
+        ws.cell("A10").unwrap().value(),
+        &Value::String(" literal ".into())
+    );
+
+    // Cached-value mode (data_only = true): eager
+    let wb_data = Workbook::open_with_options(&path, OpenOptions::new().data_only(true)).unwrap();
+    assert!(wb_data.data_only());
+    let ws_data = wb_data.active().unwrap();
+    assert_eq!(ws_data.cell("A1").unwrap().value(), &Value::Number(3.0));
+    assert_eq!(
+        ws_data.cell("A2").unwrap().value(),
+        &Value::String("hi!".into())
+    );
+    assert_eq!(
+        ws_data.cell("A3").unwrap().value(),
+        &Value::String(" a ".into())
+    );
+    assert_eq!(ws_data.cell("A4").unwrap().value(), &Value::Bool(true));
+    assert_eq!(
+        ws_data.cell("A5").unwrap().value(),
+        &Value::String("#DIV/0!".into())
+    );
+    assert_eq!(
+        ws_data.cell("A6").unwrap().value(),
+        &Value::String("#N/A".into())
+    );
+    assert_eq!(
+        ws_data.cell("A7").unwrap().value(),
+        &Value::Date(NaiveDate::from_ymd_opt(2025, 1, 21).unwrap())
+    );
+    assert_eq!(ws_data.cell("A8").unwrap().value(), &Value::Empty);
+    assert_eq!(ws_data.cell("A9").unwrap().value(), &Value::Empty);
+    assert_eq!(
+        ws_data.cell("A10").unwrap().value(),
+        &Value::String(" literal ".into())
+    );
+
+    // Cached-value mode (data_only = true): streaming readonly
+    let ro =
+        Workbook::open_readonly_with_options(&path, OpenOptions::new().data_only(true)).unwrap();
+    assert!(ro.data_only());
+    let rows: Vec<_> = ro
+        .active()
+        .unwrap()
+        .try_rows()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(rows.len(), 10);
+    let by_ref: std::collections::HashMap<_, _> = rows
+        .iter()
+        .flatten()
+        .map(|cell| (cell.reference().to_string(), cell.value().clone()))
+        .collect();
+    assert_eq!(by_ref.get("A1"), Some(&Value::Number(3.0)));
+    assert_eq!(by_ref.get("A2"), Some(&Value::String("hi!".into())));
+    assert_eq!(by_ref.get("A3"), Some(&Value::String(" a ".into())));
+    assert_eq!(by_ref.get("A4"), Some(&Value::Bool(true)));
+    assert_eq!(by_ref.get("A5"), Some(&Value::String("#DIV/0!".into())));
+    assert_eq!(by_ref.get("A6"), Some(&Value::String("#N/A".into())));
+    assert_eq!(
+        by_ref.get("A7"),
+        Some(&Value::Date(NaiveDate::from_ymd_opt(2025, 1, 21).unwrap()))
+    );
+    assert_eq!(by_ref.get("A8"), Some(&Value::Empty));
+    assert_eq!(by_ref.get("A9"), Some(&Value::Empty));
+    assert_eq!(by_ref.get("A10"), Some(&Value::String(" literal ".into())));
+}
+
+#[test]
+fn shared_formulas_expand_in_eager_and_readonly_and_read_cache_in_data_only() {
+    let sheet_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1"><v>5</v></c>
+      <c r="B1"><f t="shared" ref="B1:B3" si="0">A1*$D$1+Sheet2!C$1+LOG10(A1)&amp;"A1"</f><v>10</v></c>
+    </row>
+    <row r="2">
+      <c r="A2"><v>10</v></c>
+      <c r="B2"><f t="shared" si="0"/><v>20</v></c>
+    </row>
+    <row r="3">
+      <c r="A3"><v>15</v></c>
+      <c r="B3"><f t="shared" si="0"/><v>30</v></c>
+    </row>
+  </sheetData>
+</worksheet>"#;
+    let (_dir, path) = make_formula_fixture(sheet_xml, false);
+
+    let wb = Workbook::open(&path).unwrap();
+    let ws = wb.active().unwrap();
+    assert_eq!(
+        ws.cell("B1").unwrap().value(),
+        &Value::Formula(r#"A1*$D$1+Sheet2!C$1+LOG10(A1)&"A1""#.into())
+    );
+    assert_eq!(
+        ws.cell("B2").unwrap().value(),
+        &Value::Formula(r#"A2*$D$1+Sheet2!C$1+LOG10(A2)&"A1""#.into())
+    );
+    assert_eq!(
+        ws.cell("B3").unwrap().value(),
+        &Value::Formula(r#"A3*$D$1+Sheet2!C$1+LOG10(A3)&"A1""#.into())
+    );
+
+    let ro = Workbook::open_readonly(&path).unwrap();
+    let ro_rows: Vec<_> = ro
+        .active()
+        .unwrap()
+        .try_rows()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(
+        ro_rows[1][1].value(),
+        &Value::Formula(r#"A2*$D$1+Sheet2!C$1+LOG10(A2)&"A1""#.into())
+    );
+    assert_eq!(
+        ro_rows[2][1].value(),
+        &Value::Formula(r#"A3*$D$1+Sheet2!C$1+LOG10(A3)&"A1""#.into())
+    );
+
+    let wb_data = Workbook::open_with_options(&path, OpenOptions::new().data_only(true)).unwrap();
+    let ws_data = wb_data.active().unwrap();
+    assert_eq!(ws_data.cell("B1").unwrap().value(), &Value::Number(10.0));
+    assert_eq!(ws_data.cell("B2").unwrap().value(), &Value::Number(20.0));
+    assert_eq!(ws_data.cell("B3").unwrap().value(), &Value::Number(30.0));
+}
+
+#[test]
+fn unsupported_array_and_datatable_formulas_fail_explicitly_unless_data_only() {
+    let array_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="C1"><f t="array" ref="C1:C2">A1:A2*2</f><v>6</v></c>
+    </row>
+  </sheetData>
+</worksheet>"#;
+    let (_dir_a, array_path) = make_formula_fixture(array_xml, false);
+
+    let err = Workbook::open(&array_path).unwrap_err();
+    assert!(
+        matches!(err, OxlsxError::UnsupportedFormula { ref cell, ref kind } if cell == "C1" && kind == "array"),
+        "expected UnsupportedFormula for array, got: {err:?}"
+    );
+    let ro = Workbook::open_readonly(&array_path).unwrap();
+    let ro_err = ro
+        .active()
+        .unwrap()
+        .try_rows()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap_err();
+    assert!(
+        matches!(ro_err, OxlsxError::UnsupportedFormula { ref cell, ref kind } if cell == "C1" && kind == "array"),
+        "expected UnsupportedFormula in readonly for array, got: {ro_err:?}"
+    );
+
+    let wb_data =
+        Workbook::open_with_options(&array_path, OpenOptions::new().data_only(true)).unwrap();
+    assert_eq!(
+        wb_data.active().unwrap().cell("C1").unwrap().value(),
+        &Value::Number(6.0)
+    );
+
+    let table_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="D1"><f t="dataTable" dt2D="1" ref="D1:E2" r1="A1" r2="B1"/><v>42</v></c>
+    </row>
+  </sheetData>
+</worksheet>"#;
+    let (_dir_t, table_path) = make_formula_fixture(table_xml, false);
+    let err = Workbook::open(&table_path).unwrap_err();
+    assert!(
+        matches!(err, OxlsxError::UnsupportedFormula { ref cell, ref kind } if cell == "D1" && kind == "dataTable"),
+        "expected UnsupportedFormula for dataTable, got: {err:?}"
+    );
+    let wb_data =
+        Workbook::open_with_options(&table_path, OpenOptions::new().data_only(true)).unwrap();
+    assert_eq!(
+        wb_data.active().unwrap().cell("D1").unwrap().value(),
+        &Value::Number(42.0)
+    );
+}
+
+#[test]
+fn save_strips_stale_calc_chain_and_emits_full_calc_on_load() {
+    let sheet_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1"><f>1+2</f><v>3</v></c>
+    </row>
+  </sheetData>
+</worksheet>"#;
+    let (dir, src) = make_formula_fixture(sheet_xml, true);
+    let out = dir.path().join("saved.xlsx");
+
+    let mut wb = Workbook::open(&src).unwrap();
+    wb.active_mut().unwrap().set_cell("B1", 99.0_f64);
+    wb.save(&out).unwrap();
+
+    let mut zip = ZipArchive::new(fs::File::open(&out).unwrap()).unwrap();
+    let entries: Vec<String> = (0..zip.len())
+        .map(|i| zip.by_index(i).unwrap().name().to_string())
+        .collect();
+    assert!(
+        !entries
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case("xl/calcChain.xml")),
+        "stale xl/calcChain.xml must be stripped on save: {entries:?}"
+    );
+
+    let ct_xml = read_zip_entry(&out, "[Content_Types].xml");
+    assert!(
+        !ct_xml.contains("calcChain"),
+        "calcChain content-type override must be stripped: {ct_xml}"
+    );
+
+    let wb_rels = read_zip_entry(&out, "xl/_rels/workbook.xml.rels");
+    assert!(
+        !wb_rels.contains("calcChain"),
+        "calcChain rel must not be emitted: {wb_rels}"
+    );
+
+    let wb_xml = read_zip_entry(&out, "xl/workbook.xml");
+    assert!(
+        wb_xml.contains(r#"<calcPr fullCalcOnLoad="1"/>"#),
+        "expected fullCalcOnLoad in workbook.xml: {wb_xml}"
+    );
+}
