@@ -127,6 +127,32 @@ Intentional differences normalized by that suite:
 - **Unstyled blanks:** unstyled blank cells are omitted on save, while styled
   blank cells keep their formatting with value `None`.
 
+### Large-sheet read-only completeness and memory scaling
+
+`cargo test` runs `tests/readonly_large_sheet.rs` and `tests/readonly_memory.rs`,
+which generate deterministic, compressible workbooks below (`~8.1 MiB`) and above
+(`~68.6 MiB`) 64 MiB uncompressed with identical 4-column shape and bounded
+shared-string cardinality (65 entries), verifying full row counts, final sentinel
+rows, and explicit errors on damaged copies without collecting all rows.
+
+To print the repeatable peak-memory breakdown at both input sizes:
+
+```bash
+cargo test --test readonly_memory -- --nocapture
+```
+
+Expected memory scaling for `Workbook::open_readonly`:
+
+- **Shared strings & workbook metadata (`open_readonly`):** `xl/sharedStrings.xml`,
+  styles, and sheet metadata are loaded upfront, so retained heap scales with
+  unique shared-string cardinality (`O(unique shared strings)`), not total row
+  count. With a bounded 65-entry shared-string table, retained heap stays ~3 KiB
+  at both 8.1 MiB and 68.6 MiB.
+- **Worksheet streaming (`try_rows`):** rows are decoded directly from the ZIP
+  deflate stream with reusable buffers, so streaming peak heap stays `O(1)` in
+  total sheet size (~149 KiB at both 8.1 MiB and 68.6 MiB uncompressed, bounded
+  by a single row plus stream/inflate buffers rather than the full worksheet XML).
+
 ## AI agent skill
 
 The [oxlsx skill](skills/oxlsx/SKILL.md) provides Python and Rust usage guidance,
