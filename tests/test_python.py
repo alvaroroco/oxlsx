@@ -1988,6 +1988,140 @@ def test_xlsm_keep_vba_missing_part_raises(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# Advanced formula behavior: data_only, shared formulas, calcChain (#87 / #47)
+# ---------------------------------------------------------------------------
+
+
+def _make_formula_fixture(tmp_path, sheet_xml: str, with_calc_chain: bool = False):
+    base = tmp_path / "base_formula.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Calc"
+    ws["A7"] = datetime.date(2025, 1, 21)
+    wb.save(base)
+
+    out = tmp_path / "formulas.xlsx"
+    with zipfile.ZipFile(base, "r") as src, zipfile.ZipFile(out, "w") as dst:
+        for name in src.namelist():
+            data = src.read(name)
+            if name == "xl/worksheets/sheet1.xml":
+                dst.writestr(name, sheet_xml.encode("utf-8"))
+            elif name == "[Content_Types].xml" and with_calc_chain:
+                xml = data.decode("utf-8").replace(
+                    "</Types>",
+                    '<Override PartName="/xl/calcChain.xml" '
+                    'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml"/>'
+                    "</Types>",
+                )
+                dst.writestr(name, xml.encode("utf-8"))
+            elif name == "xl/_rels/workbook.xml.rels" and with_calc_chain:
+                xml = data.decode("utf-8").replace(
+                    "</Relationships>",
+                    '<Relationship Id="rId99" '
+                    'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/calcChain" '
+                    'Target="calcChain.xml"/></Relationships>',
+                )
+                dst.writestr(name, xml.encode("utf-8"))
+            else:
+                dst.writestr(name, data)
+        if with_calc_chain:
+            dst.writestr(
+                "xl/calcChain.xml",
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<calcChain xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                '<c r="A1" i="1"/></calcChain>',
+            )
+    return out
+
+
+def test_load_workbook_data_only_and_shared_formulas_match_openpyxl(tmp_path):
+    sheet_xml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1"><f>1+2</f><v>3</v></c>
+      <c r="B1"><f t="shared" ref="B1:B2" si="0">A1*2</f><v>6</v></c>
+    </row>
+    <row r="2">
+      <c r="A2" t="str"><f>"hi"&amp;"!"</f><v>hi!</v></c>
+      <c r="B2"><f t="shared" si="0"/><v>12</v></c>
+    </row>
+    <row r="3"><c r="A3" t="str"><f>" a "</f><v> a </v></c></row>
+    <row r="4"><c r="A4" t="b"><f>1=1</f><v>1</v></c></row>
+    <row r="5"><c r="A5" t="e"><f>1/0</f><v>#DIV/0!</v></c></row>
+    <row r="6"><c r="A6" t="e"><v>#N/A</v></c></row>
+    <row r="7"><c r="A7" s="1"><f>DATE(2025,1,21)</f><v>45678</v></c></row>
+    <row r="8"><c r="A8"><f>SUM(A1:A2)</f></c></row>
+    <row r="9"><c r="A9" t="str"><f>""</f><v></v></c></row>
+  </sheetData>
+</worksheet>"""
+    path = _make_formula_fixture(tmp_path, sheet_xml)
+    coords = ["A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8", "A9", "B1", "B2"]
+
+    for data_only in (False, True):
+        op_wb = openpyxl.load_workbook(path, data_only=data_only)
+        ox_wb = oxlsx.load_workbook(str(path), data_only=data_only)
+        try:
+            for coord in coords:
+                expected = op_wb["Calc"][coord].value
+                actual = ox_wb["Calc"][coord].value
+                if isinstance(expected, datetime.datetime) and isinstance(actual, datetime.date):
+                    expected = expected.date()
+                assert actual == expected, (
+                    f"data_only={data_only} mismatch at {coord}: expected {expected!r}, got {actual!r}"
+                )
+        finally:
+            op_wb.close()
+
+
+def test_array_formula_raises_not_implemented_unless_data_only(tmp_path):
+    sheet_xml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="C1"><f t="array" ref="C1:C2">A1:A2*2</f><v>6</v></c>
+    </row>
+  </sheetData>
+</worksheet>"""
+    path = _make_formula_fixture(tmp_path, sheet_xml)
+
+    with pytest.raises(NotImplementedError, match="array"):
+        oxlsx.load_workbook(str(path))
+
+    wb_data = oxlsx.load_workbook(str(path), data_only=True)
+    assert wb_data["Calc"]["C1"].value == 6
+
+
+def test_save_strips_calc_chain_and_sets_full_calc_on_load_for_openpyxl(tmp_path):
+    sheet_xml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1"><f>1+2</f><v>3</v></c>
+    </row>
+  </sheetData>
+</worksheet>"""
+    src = _make_formula_fixture(tmp_path, sheet_xml, with_calc_chain=True)
+    out = tmp_path / "saved.xlsx"
+
+    wb = oxlsx.load_workbook(str(src))
+    wb["Calc"]["B1"] = 10
+    wb.save(str(out))
+
+    with zipfile.ZipFile(out) as zf:
+        assert "xl/calcChain.xml" not in zf.namelist()
+        assert "calcChain" not in zf.read("[Content_Types].xml").decode("utf-8")
+        assert 'fullCalcOnLoad="1"' in zf.read("xl/workbook.xml").decode("utf-8")
+
+    reopened = openpyxl.load_workbook(out, data_only=False)
+    try:
+        assert reopened["Calc"]["A1"].value == "=1+2"
+        assert reopened["Calc"]["B1"].value == 10
+    finally:
+        reopened.close()
+
+
+# ---------------------------------------------------------------------------
 # Python typing: shipped PyO3 public API stub
 # ---------------------------------------------------------------------------
 

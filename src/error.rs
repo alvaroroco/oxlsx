@@ -16,6 +16,10 @@ pub enum OxlsxError {
     TableIntersection(String),
     #[error("move_range with translate=true is not supported: formula translation is out of scope")]
     UnsupportedTranslate,
+    #[error(
+        "unsupported formula type '{kind}' in cell {cell}: open with data_only=true to read cached values"
+    )]
+    UnsupportedFormula { cell: String, kind: String },
     #[error("writer is failed and cannot persist a workbook")]
     WriterFailed,
     #[error("writer already committed to {destination:?}; it cannot save to another destination")]
@@ -50,6 +54,18 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "move_range with translate=true is not supported: formula translation is out of scope"
+        );
+    }
+
+    #[test]
+    fn renders_unsupported_formula_message() {
+        let err = OxlsxError::UnsupportedFormula {
+            cell: "C1".to_string(),
+            kind: "array".to_string(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "unsupported formula type 'array' in cell C1: open with data_only=true to read cached values"
         );
     }
 }

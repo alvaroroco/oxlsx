@@ -11,11 +11,11 @@ use std::path::Path;
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
-pub(crate) use self::package::is_vba_part;
 use self::package::{
     commit_atomic, copy_unknown_entries, write_content_types, write_content_types_from_source,
     write_root_rels,
 };
+pub(crate) use self::package::{is_calc_chain_part, is_vba_part};
 use self::styles::{collect_styles, write_styles_xml};
 use self::workbook::{
     assign_table_ids, collect_shared_strings, ensure_unique_table_display_names,
@@ -207,6 +207,7 @@ fn write_xlsx_to_path(
         || !commented_sheets.is_empty()
         || total_tables > 0
         || (wb.source_has_vba && !wb.keep_vba)
+        || wb.source_has_calc_chain
     {
         write_content_types_from_source(
             &mut zip,
