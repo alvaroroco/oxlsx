@@ -1,5 +1,7 @@
 use super::xml::{write_empty, write_end, write_start, write_zip_entry, xml_writer_with_decl};
 use crate::OxlsxError;
+use quick_xml::events::{BytesStart, Event};
+use quick_xml::{Reader, Writer};
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -7,6 +9,15 @@ use std::path::Path;
 use tempfile::NamedTempFile;
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
+
+const XLSX_WORKBOOK_CONTENT_TYPE: &str =
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml";
+const XLSM_WORKBOOK_CONTENT_TYPE: &str = "application/vnd.ms-excel.sheet.macroEnabled.main+xml";
+
+pub(crate) fn is_vba_part(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("xl/vba") || lower == "xl/_rels/vbaproject.bin.rels"
+}
 
 pub(super) fn commit_atomic(
     path: &Path,
@@ -206,6 +217,7 @@ pub(super) fn copy_unknown_entries(
     written_entries: &HashSet<String>,
     sheet_count: usize,
     preserve_original: bool,
+    keep_vba: bool,
 ) -> Result<(), OxlsxError> {
     let source_file = File::open(source)?;
     let mut archive = ZipArchive::new(source_file)?;
@@ -214,7 +226,7 @@ pub(super) fn copy_unknown_entries(
         let source_entry = archive.by_index(index)?;
         let name = source_entry.name().to_string();
         if written_entries.contains(&name)
-            || is_writer_owned_entry(&name, sheet_count, preserve_original)
+            || is_writer_owned_entry(&name, sheet_count, preserve_original, keep_vba)
         {
             continue;
         }
@@ -224,8 +236,17 @@ pub(super) fn copy_unknown_entries(
     Ok(())
 }
 
-fn is_writer_owned_entry(name: &str, sheet_count: usize, preserve_original: bool) -> bool {
+fn is_writer_owned_entry(
+    name: &str,
+    sheet_count: usize,
+    preserve_original: bool,
+    keep_vba: bool,
+) -> bool {
     if !preserve_original && (name == "[Content_Types].xml" || name == "_rels/.rels") {
+        return true;
+    }
+
+    if !keep_vba && is_vba_part(name) {
         return true;
     }
 
@@ -383,6 +404,7 @@ pub(super) fn write_content_types_from_source(
     commented_sheets: &[usize],
     total_tables: usize,
     has_shared_strings: bool,
+    keep_vba: bool,
 ) -> Result<(), OxlsxError> {
     let source_file = File::open(source)?;
     let mut archive = ZipArchive::new(source_file)?;
@@ -390,6 +412,10 @@ pub(super) fn write_content_types_from_source(
     archive
         .by_name("[Content_Types].xml")?
         .read_to_string(&mut xml)?;
+
+    if !keep_vba {
+        xml = strip_vba_content_types(&xml)?;
+    }
 
     // FIX 1: Strip ALL existing `/xl/tables/tableN.xml` overrides before appending
     // the writer-owned ones. The writer owns all table parts (see `is_writer_owned_entry`),
@@ -452,6 +478,90 @@ pub(super) fn write_content_types_from_source(
     }
 
     write_zip_entry(zip, options, "[Content_Types].xml", xml.into_bytes())
+}
+
+fn strip_vba_content_types(xml: &str) -> Result<String, OxlsxError> {
+    if !xml.contains("macroEnabled") && !xml.contains("vbaProject") && !xml.contains("vbaData") {
+        return Ok(xml.to_string());
+    }
+
+    let mut reader = Reader::from_str(xml);
+    let mut writer = Writer::new(Vec::with_capacity(xml.len()));
+    let mut buf = Vec::new();
+    let mut skipping_depth = 0usize;
+
+    loop {
+        match reader.read_event_into(&mut buf)? {
+            Event::Start(e) => {
+                if skipping_depth > 0 {
+                    skipping_depth += 1;
+                } else if should_drop_vba_content_type(&e)? {
+                    skipping_depth = 1;
+                } else {
+                    writer.write_event(Event::Start(downgrade_macro_workbook_type(&e)?))?;
+                }
+            }
+            Event::Empty(e) => {
+                if skipping_depth == 0 && !should_drop_vba_content_type(&e)? {
+                    writer.write_event(Event::Empty(downgrade_macro_workbook_type(&e)?))?;
+                }
+            }
+            Event::End(e) => {
+                if skipping_depth > 0 {
+                    skipping_depth -= 1;
+                } else {
+                    writer.write_event(Event::End(e))?;
+                }
+            }
+            Event::Eof => break,
+            other => {
+                if skipping_depth == 0 {
+                    writer.write_event(other)?;
+                }
+            }
+        }
+        buf.clear();
+    }
+
+    String::from_utf8(writer.into_inner())
+        .map_err(|err| OxlsxError::InvalidFormat(format!("invalid UTF-8 in content types: {err}")))
+}
+
+fn should_drop_vba_content_type(elem: &BytesStart<'_>) -> Result<bool, OxlsxError> {
+    let name = elem.local_name();
+    if name.as_ref() != b"Default" && name.as_ref() != b"Override" {
+        return Ok(false);
+    }
+    for attr in elem.attributes().with_checks(false) {
+        let attr = attr.map_err(|err| OxlsxError::Xml(err.into()))?;
+        let value = attr.unescape_value()?;
+        if attr.key.as_ref() == b"ContentType"
+            && (value.contains("vbaProject") || value.contains("vbaData"))
+        {
+            return Ok(true);
+        }
+        if attr.key.as_ref() == b"PartName" && is_vba_part(value.trim_start_matches('/')) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn downgrade_macro_workbook_type<'a>(
+    elem: &BytesStart<'a>,
+) -> Result<BytesStart<'static>, OxlsxError> {
+    let mut rebuilt = BytesStart::new(String::from_utf8_lossy(elem.name().as_ref()).into_owned());
+    for attr in elem.attributes().with_checks(false) {
+        let attr = attr.map_err(|err| OxlsxError::Xml(err.into()))?;
+        let key = String::from_utf8_lossy(attr.key.as_ref()).into_owned();
+        let value = attr.unescape_value()?;
+        if attr.key.as_ref() == b"ContentType" && value.as_ref() == XLSM_WORKBOOK_CONTENT_TYPE {
+            rebuilt.push_attribute((key.as_str(), XLSX_WORKBOOK_CONTENT_TYPE));
+        } else {
+            rebuilt.push_attribute((key.as_str(), value.as_ref()));
+        }
+    }
+    Ok(rebuilt)
 }
 
 pub(super) fn write_root_rels(

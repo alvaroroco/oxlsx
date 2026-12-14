@@ -269,6 +269,13 @@ Significant leading, trailing, and whitespace-only text in shared and inline
 strings is preserved across eager reads, streaming reads, and saves, emitting
 `xml:space="preserve"` on shared-string entries when required.
 
+Macro-enabled workbooks (`.xlsm`) can preserve their VBA project (`xl/vbaProject.bin`,
+workbook `codeName`, relationship, and macro-enabled content type) by opening with
+`Workbook::open_with_options(path, OpenOptions::new().keep_vba(true))` in Rust or
+`oxlsx.load_workbook(path, keep_vba=True)` in Python. The default (`keep_vba=false`)
+strips VBA parts and downgrades the workbook content type to standard `.xlsx`,
+matching `openpyxl.load_workbook`.
+
 ```rust
 use oxlsx::{Color, Fill, Font, Workbook};
 
@@ -298,6 +305,7 @@ fn main() -> Result<(), oxlsx::OxlsxError> {
 | openpyxl (Python) | oxlsx (Rust) |
 |-------------------|--------------|
 | `load_workbook("f.xlsx")` | `Workbook::open("f.xlsx")` |
+| `load_workbook("f.xlsm", keep_vba=True)` | `Workbook::open_with_options("f.xlsm", OpenOptions::new().keep_vba(true))` |
 | `Workbook()` | `Workbook::new()` |
 | `wb.worksheets` | `wb.worksheets()` |
 | `wb.sheetnames` | `wb.sheetnames()` |

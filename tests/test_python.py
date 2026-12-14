@@ -1887,6 +1887,106 @@ def test_cell_zero_index_raises_valueerror():
     # Valid 1-based access still works.
     assert ws.cell(row=1, column=1).value == "valid"
 
+
+# ---------------------------------------------------------------------------
+# Macro-enabled (.xlsm) preservation via keep_vba (#85 / #47)
+# ---------------------------------------------------------------------------
+
+
+def _make_xlsm_fixture(tmp_path, include_vba_binary=True):
+    """Build a macro-enabled .xlsm fixture on top of an openpyxl-authored workbook."""
+    base = tmp_path / "base.xlsx"
+    seed = openpyxl.Workbook()
+    ws = seed.active
+    ws.title = "Macros"
+    ws["A1"] = "existing"
+    ws["B1"] = 10
+    seed.save(base)
+
+    vba_bytes = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1synthetic-vba-project-payload"
+    xlsm = tmp_path / "macro.xlsm"
+    with zipfile.ZipFile(base, "r") as src, zipfile.ZipFile(xlsm, "w") as dst:
+        for name in src.namelist():
+            data = src.read(name)
+            if name == "[Content_Types].xml":
+                xml = data.decode("utf-8").replace(
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
+                    "application/vnd.ms-excel.sheet.macroEnabled.main+xml",
+                )
+                xml = xml.replace(
+                    "</Types>",
+                    '<Override PartName="/xl/vbaProject.bin" '
+                    'ContentType="application/vnd.ms-office.vbaProject"/></Types>',
+                )
+                dst.writestr(name, xml.encode("utf-8"))
+            elif name == "xl/workbook.xml":
+                xml = data.decode("utf-8").replace(
+                    "<bookViews>",
+                    '<workbookPr codeName="ThisWorkbook"/><bookViews>',
+                )
+                dst.writestr(name, xml.encode("utf-8"))
+            elif name == "xl/_rels/workbook.xml.rels":
+                xml = data.decode("utf-8").replace(
+                    "</Relationships>",
+                    '<Relationship Id="rId99" '
+                    'Type="http://schemas.microsoft.com/office/2006/relationships/vbaProject" '
+                    'Target="vbaProject.bin"/></Relationships>',
+                )
+                dst.writestr(name, xml.encode("utf-8"))
+            else:
+                dst.writestr(name, data)
+        if include_vba_binary:
+            dst.writestr("xl/vbaProject.bin", vba_bytes)
+    return xlsm, vba_bytes
+
+
+def test_xlsm_keep_vba_round_trip_with_openpyxl(tmp_path):
+    src, vba_bytes = _make_xlsm_fixture(tmp_path, include_vba_binary=True)
+    out = tmp_path / "edited.xlsm"
+
+    wb = oxlsx.load_workbook(str(src), keep_vba=True)
+    wb.active["C1"] = "edited"
+    wb.save(str(out))
+
+    reopened = openpyxl.load_workbook(out, keep_vba=True)
+    try:
+        assert reopened.vba_archive is not None
+        assert reopened.vba_archive.read("xl/vbaProject.bin") == vba_bytes
+        assert reopened["Macros"]["A1"].value == "existing"
+        assert reopened["Macros"]["B1"].value == 10
+        assert reopened["Macros"]["C1"].value == "edited"
+    finally:
+        if reopened.vba_archive is not None:
+            reopened.vba_archive.close()
+        reopened.close()
+
+
+def test_xlsm_default_keep_vba_false_strips_vba_for_openpyxl(tmp_path):
+    src, _ = _make_xlsm_fixture(tmp_path, include_vba_binary=True)
+    out = tmp_path / "clean.xlsx"
+
+    wb = oxlsx.load_workbook(str(src))
+    wb.active["C1"] = "edited"
+    wb.save(str(out))
+
+    with zipfile.ZipFile(out) as zf:
+        assert "xl/vbaProject.bin" not in zf.namelist()
+        ct_xml = zf.read("[Content_Types].xml").decode("utf-8")
+        assert "macroEnabled" not in ct_xml
+        assert "vbaProject" not in ct_xml
+
+    reopened = openpyxl.load_workbook(out)
+    assert reopened.vba_archive is None
+    assert reopened["Macros"]["A1"].value == "existing"
+    assert reopened["Macros"]["C1"].value == "edited"
+
+
+def test_xlsm_keep_vba_missing_part_raises(tmp_path):
+    broken, _ = _make_xlsm_fixture(tmp_path, include_vba_binary=False)
+    with pytest.raises(ValueError, match="vbaProject.bin"):
+        oxlsx.load_workbook(str(broken), keep_vba=True)
+
+
 # ---------------------------------------------------------------------------
 # Python typing: shipped PyO3 public API stub
 # ---------------------------------------------------------------------------
