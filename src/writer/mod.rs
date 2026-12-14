@@ -12,8 +12,8 @@ use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
 use self::package::{
-    commit_atomic, copy_unknown_entries, write_content_types, write_content_types_from_source,
-    write_root_rels,
+    ContentTypesManifest, commit_atomic, copy_unknown_entries, write_content_types,
+    write_content_types_from_source, write_root_rels,
 };
 pub(crate) use self::package::{is_calc_chain_part, is_vba_part};
 use self::styles::{collect_styles, write_styles_xml};
@@ -208,15 +208,19 @@ fn write_xlsx_to_path(
         || total_tables > 0
         || (wb.source_has_vba && !wb.keep_vba)
         || wb.source_has_calc_chain
+        || sheets.len() != wb.original_sheet_count
     {
         write_content_types_from_source(
             &mut zip,
             options,
             source_path.expect("source path exists when preserve_original is true"),
-            &commented_sheets,
-            total_tables,
-            has_shared_strings,
-            wb.keep_vba,
+            &ContentTypesManifest {
+                sheet_count: sheets.len(),
+                commented_sheets: &commented_sheets,
+                total_tables,
+                has_shared_strings,
+                keep_vba: wb.keep_vba,
+            },
         )?;
         written_entries.insert("[Content_Types].xml".to_string());
     }

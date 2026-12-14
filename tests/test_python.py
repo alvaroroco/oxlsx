@@ -2127,8 +2127,8 @@ def test_save_strips_calc_chain_and_sets_full_calc_on_load_for_openpyxl(tmp_path
 
 
 def test_root_stub_covers_public_pyo3_api():
-    """The maturin root stub must describe the public Python API."""
-    stub_path = os.path.join(os.path.dirname(__file__), "..", "oxlsx.pyi")
+    """The packaged type stub must describe the public Python API."""
+    stub_path = os.path.join(os.path.dirname(__file__), "..", "python", "oxlsx", "__init__.pyi")
     with open(stub_path, encoding="utf-8") as stub_file:
         stub = stub_file.read()
 

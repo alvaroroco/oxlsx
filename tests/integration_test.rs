@@ -4767,3 +4767,64 @@ fn save_strips_stale_calc_chain_and_emits_full_calc_on_load() {
         "expected fullCalcOnLoad in workbook.xml: {wb_xml}"
     );
 }
+
+// ── Issue #89 (#47 sub-slice 1): Number format & sheet management primitives ─
+
+#[test]
+fn cell_number_format_and_sheet_management_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("formatted_sheets.xlsx");
+
+    let mut wb = Workbook::new();
+    {
+        let ws = wb.active_mut().unwrap();
+        ws.set_title("Summary");
+        ws.set_cell("A1", 1234.5_f64);
+        ws.set_cell_number_format("A1", "#,##0.00");
+        ws.set_cell_font(
+            "A1",
+            Font {
+                name: "Arial".to_string(),
+                size: 14.0,
+                bold: true,
+                italic: true,
+                strike: true,
+                color: Some(Color::Argb("00FF0000".to_string())),
+            },
+        );
+        ws.set_cell_fill(
+            "A1",
+            Fill {
+                pattern_type: "solid".to_string(),
+                fg_color: Some(Color::Argb("00FFFF00".to_string())),
+                bg_color: None,
+            },
+        );
+    }
+
+    wb.create_sheet("Temp").set_cell("A1", "remove-me");
+    wb.create_sheet("Keep").set_cell("A1", "kept");
+    assert_eq!(wb.sheetnames(), vec!["Summary", "Temp", "Keep"]);
+
+    let removed = wb.remove_sheet("Temp").expect("Temp sheet should exist");
+    assert_eq!(removed.title(), "Temp");
+    assert!(wb.remove_sheet("Missing").is_none());
+    assert_eq!(wb.sheetnames(), vec!["Summary", "Keep"]);
+
+    wb.save(&out).unwrap();
+
+    let reopened = Workbook::open(&out).unwrap();
+    assert_eq!(reopened.sheetnames(), vec!["Summary", "Keep"]);
+    let summary = reopened.sheet_by_name("Summary").unwrap();
+    let a1 = summary.cell("A1").unwrap();
+    assert_eq!(a1.value(), &Value::Number(1234.5));
+    assert_eq!(a1.number_format(), Some("#,##0.00"));
+    let font = a1.font().unwrap();
+    assert_eq!(font.name, "Arial");
+    assert_eq!(font.size, 14.0);
+    assert!(font.bold && font.italic && font.strike);
+    assert_eq!(font.color, Some(Color::Argb("00FF0000".to_string())));
+    let fill = a1.fill().unwrap();
+    assert_eq!(fill.pattern_type, "solid");
+    assert_eq!(fill.fg_color, Some(Color::Argb("00FFFF00".to_string())));
+}

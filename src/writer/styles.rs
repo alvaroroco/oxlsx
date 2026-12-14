@@ -64,11 +64,10 @@ pub(crate) fn collect_styles(
 
     for (sheet_idx, sheet) in sheets.iter().enumerate() {
         for (reference, cell) in sheet.cells() {
-            if preserve_original && cell.write_font.is_none() && cell.write_fill.is_none() {
-                continue;
-            }
-
-            if cell.write_font.is_none() && cell.write_fill.is_none() {
+            if cell.write_font.is_none()
+                && cell.write_fill.is_none()
+                && cell.write_number_format.is_none()
+            {
                 continue;
             }
 
@@ -95,6 +94,11 @@ pub(crate) fn collect_styles(
                     .cloned()
                     .unwrap_or_else(Fill::none),
             };
+            let num_fmt_id = match &cell.write_number_format {
+                Some(fmt) if fmt.eq_ignore_ascii_case("General") => 0,
+                Some(fmt) => find_or_push_num_fmt(&mut num_fmts, fmt)?,
+                None => base_xf.num_fmt_id,
+            };
 
             let font_idx = find_or_push(&mut fonts, font) as u32;
             let fill_idx = find_or_push(&mut fills, fill) as u32;
@@ -103,7 +107,7 @@ pub(crate) fn collect_styles(
                 CellXf {
                     font_id: font_idx,
                     fill_id: fill_idx,
-                    num_fmt_id: base_xf.num_fmt_id,
+                    num_fmt_id,
                 },
             ) as u32;
 
@@ -113,6 +117,9 @@ pub(crate) fn collect_styles(
 
     for (sheet_idx, sheet) in sheets.iter().enumerate() {
         for (reference, cell) in sheet.cells() {
+            if cell.write_number_format.is_some() {
+                continue;
+            }
             let Some(kind) = crate::temporal::value_kind(cell.value()) else {
                 continue;
             };

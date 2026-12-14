@@ -12,7 +12,7 @@ use pyo3::types::{PyAny, PyDict, PyModule, PyTuple};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 #[pymodule]
-fn oxlsx(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+fn _oxlsx(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(load_workbook, m)?)?;
     m.add_function(wrap_pyfunction!(get_column_letter, m)?)?;
     m.add_function(wrap_pyfunction!(column_index_from_string, m)?)?;
@@ -235,6 +235,29 @@ impl PyWorkbook {
         })
     }
 
+    fn __delitem__(&self, title: &str) -> PyResult<()> {
+        let mut workbook = self.lock()?;
+        workbook
+            .remove_sheet(title)
+            .map(|_| ())
+            .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err(title.to_string()))
+    }
+
+    #[pyo3(signature = (title = None, index = None))]
+    fn create_sheet(&self, title: Option<&str>, index: Option<usize>) -> PyResult<PyWorksheet> {
+        let mut workbook = self.lock()?;
+        let base = title.unwrap_or("Sheet");
+        let unique = unique_sheet_title(&workbook, base);
+        let insert_at = index
+            .unwrap_or(workbook.worksheets().len())
+            .min(workbook.worksheets().len());
+        workbook.create_sheet_at(&unique, Some(insert_at));
+        Ok(PyWorksheet {
+            workbook: Arc::clone(&self.inner),
+            sheet_index: insert_at,
+        })
+    }
+
     fn save(&self, path: &str) -> PyResult<()> {
         let workbook = self.lock()?;
         match workbook.save(path) {
@@ -249,6 +272,21 @@ impl PyWorkbook {
             workbook: Arc::clone(&self.inner),
             sheet_index: None,
         }
+    }
+}
+
+fn unique_sheet_title(workbook: &Workbook, base: &str) -> String {
+    let existing = workbook.sheetnames();
+    if !existing.contains(&base) {
+        return base.to_string();
+    }
+    let mut suffix = 1usize;
+    loop {
+        let candidate = format!("{base}{suffix}");
+        if !existing.iter().any(|name| *name == candidate) {
+            return candidate;
+        }
+        suffix += 1;
     }
 }
 
@@ -476,6 +514,16 @@ impl PyWorksheet {
         Ok(sheet.title().to_string())
     }
 
+    #[setter]
+    fn set_title(&self, title: &str) -> PyResult<()> {
+        let mut workbook = self.lock()?;
+        let sheet = workbook
+            .sheet_mut(self.sheet_index)
+            .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err("Worksheet not found"))?;
+        sheet.set_title(title);
+        Ok(())
+    }
+
     fn __getitem__(&self, coord: &str) -> PyResult<PyCell> {
         self.cell_from_coord(coord)
     }
@@ -678,6 +726,24 @@ impl PyWorksheet {
             .sheet_mut(self.sheet_index)
             .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err("Worksheet not found"))?;
         sheet.set_cell_fill(coord, fill.inner.clone());
+        Ok(())
+    }
+
+    fn set_cell_font(&self, coord: &str, font: &PyFont) -> PyResult<()> {
+        let mut workbook = self.lock()?;
+        let sheet = workbook
+            .sheet_mut(self.sheet_index)
+            .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err("Worksheet not found"))?;
+        sheet.set_cell_font(coord, font.inner.clone());
+        Ok(())
+    }
+
+    fn set_cell_number_format(&self, coord: &str, format: &str) -> PyResult<()> {
+        let mut workbook = self.lock()?;
+        let sheet = workbook
+            .sheet_mut(self.sheet_index)
+            .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err("Worksheet not found"))?;
+        sheet.set_cell_number_format(coord, format);
         Ok(())
     }
 
@@ -1123,19 +1189,24 @@ impl PyCell {
     #[getter]
     fn font(&self) -> Option<PyFont> {
         self.inner
-            .font()
-            .cloned()
-            .or_else(|| self.inner.write_font.clone())
+            .write_font
+            .clone()
+            .or_else(|| self.inner.font().cloned())
             .map(|inner| PyFont { inner })
     }
 
     #[getter]
     fn fill(&self) -> Option<PyFill> {
         self.inner
-            .fill()
-            .cloned()
-            .or_else(|| self.inner.write_fill.clone())
+            .write_fill
+            .clone()
+            .or_else(|| self.inner.fill().cloned())
             .map(|inner| PyFill { inner })
+    }
+
+    #[getter]
+    fn number_format(&self) -> Option<String> {
+        self.inner.number_format().map(str::to_owned)
     }
 
     #[getter]
@@ -1571,6 +1642,45 @@ struct PyFont {
 
 #[pymethods]
 impl PyFont {
+    #[new]
+    #[pyo3(signature = (
+        name = None,
+        size = None,
+        bold = false,
+        italic = false,
+        strike = false,
+        color = None,
+    ))]
+    fn new(
+        name: Option<String>,
+        size: Option<f64>,
+        bold: bool,
+        italic: bool,
+        strike: bool,
+        color: Option<String>,
+    ) -> Self {
+        Self {
+            inner: Font {
+                name: name.unwrap_or_default(),
+                size: size.unwrap_or(0.0),
+                bold,
+                italic,
+                strike,
+                color: color.map(Color::Argb),
+            },
+        }
+    }
+
+    #[getter]
+    fn name(&self) -> Option<&str> {
+        (!self.inner.name.is_empty()).then_some(self.inner.name.as_str())
+    }
+
+    #[getter]
+    fn size(&self) -> Option<f64> {
+        (self.inner.size > 0.0).then_some(self.inner.size)
+    }
+
     #[getter]
     fn bold(&self) -> bool {
         self.inner.bold

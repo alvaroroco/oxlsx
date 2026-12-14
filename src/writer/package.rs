@@ -275,7 +275,12 @@ fn is_writer_owned_entry(
         return true;
     }
 
-    (1..=sheet_count).any(|sheet_idx| name == format!("xl/worksheets/sheet{sheet_idx}.xml"))
+    if name.starts_with("xl/worksheets/sheet") && name.ends_with(".xml") {
+        return true;
+    }
+
+    let _ = sheet_count;
+    false
 }
 
 pub(super) fn write_content_types(
@@ -407,15 +412,25 @@ pub(super) fn write_content_types(
     write_zip_entry(zip, options, "[Content_Types].xml", xml.into_inner())
 }
 
+pub(super) struct ContentTypesManifest<'a> {
+    pub sheet_count: usize,
+    pub commented_sheets: &'a [usize],
+    pub total_tables: usize,
+    pub has_shared_strings: bool,
+    pub keep_vba: bool,
+}
+
 pub(super) fn write_content_types_from_source(
     zip: &mut ZipWriter<File>,
     options: SimpleFileOptions,
     source: &Path,
-    commented_sheets: &[usize],
-    total_tables: usize,
-    has_shared_strings: bool,
-    keep_vba: bool,
+    manifest: &ContentTypesManifest<'_>,
 ) -> Result<(), OxlsxError> {
+    let sheet_count = manifest.sheet_count;
+    let commented_sheets = manifest.commented_sheets;
+    let total_tables = manifest.total_tables;
+    let has_shared_strings = manifest.has_shared_strings;
+    let keep_vba = manifest.keep_vba;
     let source_file = File::open(source)?;
     let mut archive = ZipArchive::new(source_file)?;
     let mut xml = String::new();
@@ -424,6 +439,30 @@ pub(super) fn write_content_types_from_source(
         .read_to_string(&mut xml)?;
 
     xml = strip_package_content_types(&xml, !keep_vba)?;
+
+    // Reconcile worksheet overrides when sheets were added or removed during RMW.
+    for n in (sheet_count + 1)..=1000 {
+        let pattern_no_space = format!(
+            r#"<Override PartName="/xl/worksheets/sheet{n}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>"#
+        );
+        xml = xml.replace(&pattern_no_space, "");
+        let pattern_with_space = format!(
+            r#"<Override PartName="/xl/worksheets/sheet{n}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml" />"#
+        );
+        xml = xml.replace(&pattern_with_space, "");
+    }
+    let mut missing_sheet_overrides = String::new();
+    for idx in 1..=sheet_count {
+        let part_name = format!("/xl/worksheets/sheet{idx}.xml");
+        if !xml.contains(part_name.as_str()) {
+            missing_sheet_overrides.push_str(&format!(
+                r#"<Override PartName="{part_name}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>"#
+            ));
+        }
+    }
+    if !missing_sheet_overrides.is_empty() {
+        xml = xml.replace("</Types>", &format!("{missing_sheet_overrides}</Types>"));
+    }
 
     // FIX 1: Strip ALL existing `/xl/tables/tableN.xml` overrides before appending
     // the writer-owned ones. The writer owns all table parts (see `is_writer_owned_entry`),
